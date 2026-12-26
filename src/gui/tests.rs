@@ -916,3 +916,92 @@ fn an_unreadable_installed_list_keeps_the_marks_and_says_why() {
     assert!(app.model.installed.has(Kind::Formula, "git"));
     assert!(app.status.starts_with("⚠ could not read the installed"));
 }
+
+// ───────────────────────── phase 1 of the redesign: log, search, theme ─────────────────────────
+fn key_frame(ctx: &egui::Context, app: &mut BrewcatApp, key: egui::Key, modifiers: egui::Modifiers, text: Option<&str>) {
+    let mut events = vec![egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers }];
+    if let Some(t) = text {
+        events.push(egui::Event::Text(t.to_string()));
+    }
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1180.0, 720.0))),
+        events,
+        ..Default::default()
+    };
+    ctx.run_ui(raw, |ui| app.draw(ui)).drop_without_applying_deltas();
+}
+
+#[test]
+fn the_log_starts_closed_and_opens_when_brew_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let brew = fake_brew(dir.path(), "*) echo ok ;;");
+    let mut app = app_in(dir.path(), Some(brew));
+    let ctx = app.ctx.clone();
+    assert!(!app.log_open);
+    frame(&ctx, &mut app);
+    app.run_brew(vec![v(&["update"])]);
+    assert!(app.log_open);
+    pump(&mut app, |a| !a.busy);
+    frame(&ctx, &mut app);
+    // The user can close it again and it stays closed until the next batch.
+    app.log_open = false;
+    frame(&ctx, &mut app);
+    assert!(!app.log_open);
+}
+
+#[test]
+fn both_themes_draw_the_window_with_the_log_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path(), Some("/fake/brew".into()));
+    app.log(Tag::Out, "out\n");
+    app.log(Tag::Err, "err\n");
+    app.log_open = true;
+    app.model.select_first();
+    for dark in [true, false] {
+        let ctx = egui::Context::default();
+        crate::gui::theme::apply(&ctx);
+        ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
+        frame(&ctx, &mut app);
+        frame(&ctx, &mut app);
+    }
+}
+
+#[test]
+fn command_k_and_slash_focus_the_search_box() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path(), Some("/fake/brew".into()));
+    let ctx = app.ctx.clone();
+    let id = crate::gui::app::search_id();
+    frame(&ctx, &mut app);
+    assert_ne!(ctx.memory(|m| m.focused()), Some(id));
+
+    key_frame(&ctx, &mut app, egui::Key::K, egui::Modifiers::COMMAND, None);
+    frame(&ctx, &mut app);
+    assert_eq!(ctx.memory(|m| m.focused()), Some(id), "⌘K focuses the search");
+
+    // `/` from another tab goes back to Packages... only when nothing is being typed into.
+    ctx.memory_mut(|m| m.surrender_focus(id));
+    app.tab = Tab::Packages;
+    frame(&ctx, &mut app);
+    key_frame(&ctx, &mut app, egui::Key::Slash, egui::Modifiers::NONE, Some("/"));
+    frame(&ctx, &mut app);
+    assert_eq!(ctx.memory(|m| m.focused()), Some(id), "/ focuses the search");
+    assert!(app.model.search.is_empty(), "the / itself is not typed into the box");
+}
+
+#[test]
+fn escape_clears_the_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path(), Some("/fake/brew".into()));
+    let ctx = app.ctx.clone();
+    let id = crate::gui::app::search_id();
+    frame(&ctx, &mut app);
+    ctx.memory_mut(|m| m.request_focus(id));
+    app.model.search = "git".to_string();
+    app.model.refresh();
+    frame(&ctx, &mut app);
+    assert_eq!(ctx.memory(|m| m.focused()), Some(id));
+    key_frame(&ctx, &mut app, egui::Key::Escape, egui::Modifiers::NONE, None);
+    frame(&ctx, &mut app);
+    assert!(app.model.search.is_empty(), "Esc empties the search");
+}

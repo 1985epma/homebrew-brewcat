@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, TextStyle};
+use eframe::egui::{self, Align, Layout, RichText, Sense, TextStyle};
 use egui_extras::{Column, TableBuilder};
 
 use crate::brewenv;
@@ -19,6 +19,7 @@ use crate::gui::state::{
     ALL, CloseAction, InstallOutcome, InstallRequest, KITS, Model, Obj, PROFILES, Row, batch_summary, brew_line, claim_welcome,
     close_action, page_url, rosetta_flag, rosetta_present, rosetta_wanted, system,
 };
+use crate::gui::theme;
 use crate::gui::worker::{self, Msg, Notifier};
 use crate::help_text::{self, VERSION};
 use crate::{catalog, doctor, launcher, logo, sys};
@@ -90,6 +91,8 @@ pub struct BrewcatApp {
     pub tab: Tab,
     pub show_help: bool,
     pub show_about: bool,
+    /// The log panel is open. It starts closed and opens by itself when brew runs.
+    pub log_open: bool,
     pub about_os: String,
     pub about_brew: String,
     pub skills: SkillsState,
@@ -133,6 +136,7 @@ impl BrewcatApp {
             tab: Tab::Packages,
             show_help: false,
             show_about: false,
+            log_open: false,
             about_os: "checking…".to_string(),
             about_brew: "checking…".to_string(),
             skills: SkillsState::new(),
@@ -418,6 +422,7 @@ impl BrewcatApp {
             return;
         }
         self.busy = true;
+        self.log_open = true;
         self.failed_cmds.clear();
         self.set_status("Running brew…");
         self.runner.reset();
@@ -554,6 +559,7 @@ impl BrewcatApp {
     pub fn install_rosetta(&mut self) {
         self.log(Tag::Cmd, "\n$ softwareupdate --install-rosetta --agree-to-license  (administrator)\n");
         self.busy = true;
+        self.log_open = true;
         let n = self.notifier();
         std::thread::spawn(move || worker::install_rosetta(&n));
     }
@@ -627,8 +633,13 @@ impl BrewcatApp {
         if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
             self.show_help = true;
         }
+        self.search_shortcuts(&ctx);
         egui::Panel::top("topbar").show(ui, |ui| self.top_bar(ui));
-        egui::Panel::bottom("logpanel").resizable(true).default_size(150.0).min_size(100.0).show(ui, |ui| self.log_panel(ui));
+        // The first bottom panel added sits lowest: the status bar is always there, the log opens above it.
+        egui::Panel::bottom("statusbar").show(ui, |ui| self.status_bar(ui));
+        if self.log_open {
+            egui::Panel::bottom("logpanel").resizable(true).default_size(150.0).min_size(100.0).show(ui, |ui| self.log_panel(ui));
+        }
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Packages, "📦 Packages");
@@ -662,51 +673,113 @@ impl BrewcatApp {
         }
     }
 
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if let Some(tex) = &self.logo_tex {
-                ui.image((tex.id(), egui::Vec2::splat(36.0)));
+    /// ⌘K (Ctrl+K elsewhere) or `/` jumps to the search box. `/` only when nothing else is being typed into.
+    fn search_shortcuts(&mut self, ctx: &egui::Context) {
+        let nothing_focused = ctx.memory(|m| m.focused().is_none());
+        let (command_k, slash) = ctx.input_mut(|i| {
+            let command_k = i.consume_key(egui::Modifiers::COMMAND, egui::Key::K);
+            let slash = nothing_focused && self.tab == Tab::Packages && i.consume_key(egui::Modifiers::NONE, egui::Key::Slash);
+            if slash {
+                // The key also arrives as text: without this the "/" would be typed into the box it just focused.
+                i.events.retain(|e| !matches!(e, egui::Event::Text(t) if t == "/"));
             }
-            ui.label(RichText::new("brewcat").size(22.0).strong());
-            let os = if sys::is_mac() { "macOS" } else { "Linux" };
-            ui.label(RichText::new(format!("  {os} • {}", if self.brew.is_some() { "brew found" } else { "brew NOT found" })).weak());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("About").clicked() {
-                    self.open_about();
-                }
-                if ui.button("Help").clicked() {
-                    self.show_help = true;
-                }
-                if ui.button("Refresh status").clicked() {
-                    self.refresh_installed();
-                }
-                if ui.button("brew update").clicked() {
-                    self.run_brew(vec![vec!["update".to_string()]]);
-                }
-            });
+            (command_k, slash)
         });
-        ui.add_space(4.0);
+        if command_k || slash {
+            self.tab = Tab::Packages;
+            ctx.memory_mut(|m| m.request_focus(search_id()));
+        }
     }
 
-    fn log_panel(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui);
+        ui.add_space(6.0);
+        let total = ui.available_width();
+        ui.horizontal(|ui| {
+            if let Some(tex) = &self.logo_tex {
+                ui.image((tex.id(), egui::Vec2::splat(30.0)));
+            }
+            ui.label(RichText::new("brewcat").size(20.0).strong());
+            ui.label(RichText::new(format!("v{VERSION}")).color(p.weak));
+            if self.tab == Tab::Packages {
+                let width = 380.0_f32.min((total * 0.4).max(200.0));
+                let before = (total - width) / 2.0 - ui.min_rect().width();
+                ui.add_space(before.max(12.0));
+                let hint = format!("Search {} packages…   {}", catalog::catalog().items.len(), if sys::is_mac() { "⌘K" } else { "Ctrl+K" });
+                let edit = egui::TextEdit::singleline(&mut self.model.search)
+                    .id(search_id())
+                    .hint_text(RichText::new(hint).color(p.weak))
+                    .desired_width(width)
+                    .margin(egui::vec2(8.0, 5.0));
+                let response = ui.add(edit);
+                if response.changed() {
+                    self.on_search_changed();
+                }
+                // Esc empties the box (egui already took the focus away from it).
+                if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) && !self.model.search.is_empty() {
+                    self.model.search.clear();
+                    self.on_search_changed();
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.menu_button("⋯", |ui| {
+                    if ui.button("Refresh status").clicked() {
+                        self.refresh_installed();
+                        ui.close();
+                    }
+                    if ui.add_enabled(self.brew.is_some() && !self.busy, egui::Button::new("brew update")).clicked() {
+                        self.run_brew(vec![vec!["update".to_string()]]);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("About").clicked() {
+                        self.open_about();
+                        ui.close();
+                    }
+                });
+                if ui.button("?  Help").on_hover_text("How to use brewcat (F1)").clicked() {
+                    self.show_help = true;
+                }
+                let os = if sys::is_mac() { "macOS" } else { "Linux" };
+                let (dot, text) =
+                    if self.brew.is_some() { (p.ok, format!("brew ok · {os}")) } else { (p.danger, format!("brew NOT found · {os}")) };
+                ui.label(RichText::new(text).color(p.weak));
+                ui.label(RichText::new("●").color(dot));
+            });
+        });
+        ui.add_space(6.0);
+    }
+
+    /// The strip that is always at the bottom: the log toggle, what is going on, and the log actions.
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui);
+        ui.add_space(3.0);
         if self.busy || self.planning {
-            ui.add(egui::ProgressBar::new(0.0).animate(true).desired_height(8.0));
+            ui.add(egui::ProgressBar::new(0.0).animate(true).desired_height(4.0));
         }
         ui.horizontal(|ui| {
-            ui.label(&self.status);
+            let chip = if self.log_open { "▾ Log" } else { "▸ Log" };
+            if ui.selectable_label(self.log_open, chip).clicked() {
+                self.log_open = !self.log_open;
+            }
+            let failed = self.status.starts_with('⚠') || !self.failed_cmds.is_empty();
+            ui.label(RichText::new(&self.status).color(if failed { p.danger } else { p.weak }));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Copy log").clicked() {
-                    self.copy_log();
-                }
                 let can_retry = !self.failed_cmds.is_empty() && self.brew.is_some() && !self.busy && !self.planning;
                 if ui.add_enabled(can_retry, egui::Button::new("Retry failed")).clicked() {
                     self.retry_failed();
                 }
+                if ui.add_enabled(!self.log_lines.is_empty(), egui::Button::new("Copy log")).clicked() {
+                    self.copy_log();
+                }
             });
         });
-        egui::Frame::new().fill(Color32::from_rgb(0x1e, 0x1e, 0x1e)).inner_margin(6.0).show(ui, |ui| {
+        ui.add_space(3.0);
+    }
+
+    fn log_panel(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui);
+        egui::Frame::new().fill(p.log_bg).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(6.0).inner_margin(6.0).show(ui, |ui| {
             let row_h = ui.text_style_height(&TextStyle::Monospace);
             egui::ScrollArea::both().id_salt("log").stick_to_bottom(true).auto_shrink([false, false]).show_rows(
                 ui,
@@ -715,10 +788,10 @@ impl BrewcatApp {
                 |ui, range| {
                     for (tag, line) in &self.log_lines[range] {
                         let color = match tag {
-                            Tag::Out => Color32::from_rgb(0xd4, 0xd4, 0xd4),
-                            Tag::Cmd => Color32::from_rgb(0x4f, 0xc3, 0xf7),
-                            Tag::Info => Color32::from_rgb(0x81, 0xc7, 0x84),
-                            Tag::Err => Color32::from_rgb(0xef, 0x53, 0x50),
+                            Tag::Out => p.log_out,
+                            Tag::Cmd => p.log_cmd,
+                            Tag::Info => p.log_info,
+                            Tag::Err => p.log_err,
                         };
                         ui.add(egui::Label::new(RichText::new(line).monospace().color(color)).extend());
                     }
@@ -729,7 +802,7 @@ impl BrewcatApp {
 
     // ───────────────────────── Packages tab ─────────────────────────
     fn packages_tab(&mut self, ui: &mut egui::Ui) {
-        let (mut profile_changed, mut search_changed) = (false, false);
+        let mut profile_changed = false;
         ui.horizontal(|ui| {
             ui.label("Profile:");
             egui::ComboBox::from_id_salt("profile").width(230.0).selected_text(self.model.profile_label.clone()).show_ui(ui, |ui| {
@@ -744,16 +817,13 @@ impl BrewcatApp {
                 }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                search_changed = ui.add(egui::TextEdit::singleline(&mut self.model.search).desired_width(260.0)).changed();
-                ui.label("🔎 Search:");
+                let n = self.model.rows.len();
+                ui.label(RichText::new(format!("{n} {}", if n == 1 { "result" } else { "results" })).weak());
             });
         });
         ui.add_space(4.0);
         if profile_changed {
             self.on_profile();
-        }
-        if search_changed {
-            self.on_search_changed();
         }
 
         let mut picked_category: Option<String> = None;
@@ -779,7 +849,7 @@ impl BrewcatApp {
     fn table(&mut self, ui: &mut egui::Ui) {
         let selected = self.model.selected.clone();
         let kind_header = if self.model.category == KITS { "Items" } else { "Type" };
-        let green = if ui.visuals().dark_mode { Color32::from_rgb(0x66, 0xbb, 0x6a) } else { Color32::from_rgb(0x2e, 0x7d, 0x32) };
+        let p = theme::palette(ui);
         let (mut clicked, mut double): (Option<String>, bool) = (None, false);
         let rows: &[Row] = &self.model.rows;
         let ctx = ui.ctx().clone();
@@ -808,10 +878,8 @@ impl BrewcatApp {
                     body.rows(24.0, rows.len(), |mut row| {
                         let r = &rows[row.index()];
                         row.set_selected(selected.as_deref() == Some(r.obj.id().as_str()));
-                        let text = |s: &str| if r.installed { RichText::new(s).color(green) } else { RichText::new(s) };
-                        row.col(|ui| {
-                            ui.label(text(&r.mark));
-                        });
+                        let text = |s: &str| RichText::new(s);
+                        row.col(|ui| status_dot(ui, r, p));
                         row.col(|ui| {
                             ui.add(egui::Label::new(text(&r.name)).truncate());
                         });
@@ -848,10 +916,13 @@ impl BrewcatApp {
     fn details(&mut self, ui: &mut egui::Ui) {
         let row = self.model.selected_row().cloned();
         let Some(row) = row else {
-            ui.label(RichText::new("Select a package").size(18.0).strong());
-            for label in ["Install", "Uninstall", "Add to list", "Copy command", "Open page"] {
-                ui.add_enabled(false, egui::Button::new(label).min_size(egui::vec2(ui.available_width(), 0.0)));
-            }
+            ui.label(RichText::new("No package selected").size(18.0).strong());
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Pick a package to see its details and the command, and to install it. Press F1 for the guide.").weak(),
+                )
+                .wrap(),
+            );
             self.cart_box(ui);
             return;
         };
@@ -884,7 +955,7 @@ impl BrewcatApp {
         }
         if !row.reason.is_empty() {
             ui.add_space(6.0);
-            ui.add(egui::Label::new(RichText::new(&row.reason).color(Color32::from_rgb(0x42, 0x8b, 0xe0))).wrap());
+            ui.add(egui::Label::new(RichText::new(&row.reason).color(theme::palette(ui).accent)).wrap());
         }
         ui.add_space(6.0);
         let mut command = self.model.command_text(&row.obj);
@@ -893,11 +964,11 @@ impl BrewcatApp {
         command.clear();
         ui.add_space(6.0);
         let is_kit = matches!(row.obj, Obj::Kit(_));
-        if ui.add_enabled(can, full(if is_kit { "Install kit" } else { "Install" })).clicked() {
+        if ui.add_enabled(can, theme::primary_button(ui, if is_kit { "Install kit" } else { "Install" }, width)).clicked() {
             self.install_selected();
         }
         let installed_item = matches!(&row.obj, Obj::Item(i) if self.model.is_installed(i));
-        if ui.add_enabled(can && installed_item, full("Uninstall")).clicked() {
+        if ui.add_enabled(can && installed_item, theme::danger_button(ui, "Uninstall", width)).clicked() {
             self.uninstall_selected();
         }
         let cart_label = match &row.obj {
@@ -1009,6 +1080,27 @@ impl BrewcatApp {
             });
         }
         self.show_about = about_open;
+    }
+}
+
+/// The id of the search box (the shortcuts focus it from outside the top bar).
+pub fn search_id() -> egui::Id {
+    egui::Id::unique("brewcat-search")
+}
+
+/// The first cell of a row: a green dot when installed, a ring when not, a cart when it is in the list.
+fn status_dot(ui: &mut egui::Ui, r: &Row, p: theme::Palette) {
+    let size = egui::vec2(ui.available_width(), ui.available_height().max(14.0));
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    let center = rect.center();
+    if r.installed {
+        ui.painter().circle_filled(center, 4.0, p.ok);
+        response.on_hover_text("Installed");
+    } else if r.mark == "🛒" {
+        ui.painter().text(center, egui::Align2::CENTER_CENTER, "🛒", egui::FontId::proportional(12.0), p.weak);
+        response.on_hover_text("In your list");
+    } else {
+        ui.painter().circle_stroke(center, 3.5, egui::Stroke::new(1.0, p.weak));
     }
 }
 
