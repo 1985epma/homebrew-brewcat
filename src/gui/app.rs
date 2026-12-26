@@ -21,7 +21,8 @@ use crate::gui::state::{
 };
 use crate::gui::theme;
 use crate::gui::worker::{self, Msg, Notifier};
-use crate::help_text::{self, VERSION};
+use crate::guide;
+use crate::help_text::VERSION;
 use crate::{catalog, doctor, launcher, logo, sys};
 
 /// Computes the plan text for an install (the real one asks brew; tests swap it).
@@ -108,6 +109,8 @@ pub struct BrewcatApp {
     pub dialogs: VecDeque<Dialog>,
     pub tab: Tab,
     pub show_help: bool,
+    /// The section of the guide shown in the Help window.
+    pub help_section: usize,
     pub show_about: bool,
     /// The log panel is open. It starts closed and opens by itself when brew runs.
     pub log_open: bool,
@@ -160,6 +163,7 @@ impl BrewcatApp {
             dialogs: VecDeque::new(),
             tab: Tab::Packages,
             show_help: false,
+            help_section: 0,
             show_about: false,
             log_open: false,
             installed_error: None,
@@ -1345,7 +1349,8 @@ impl BrewcatApp {
         let mut help_open = self.show_help;
         if help_open {
             let mut copy = false;
-            egui::Window::new("brewcat Help").open(&mut help_open).default_size([820.0, 640.0]).show(ctx, |ui| {
+            let section = &mut self.help_section;
+            egui::Window::new("brewcat Help").open(&mut help_open).default_size([900.0, 620.0]).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if ui.button("Copy diagnostics").clicked() {
                         copy = true;
@@ -1353,9 +1358,7 @@ impl BrewcatApp {
                     ui.label(RichText::new("Copies a redacted report to paste into a GitHub issue.").weak());
                 });
                 ui.separator();
-                egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(help_text::help()).monospace()).selectable(true));
-                });
+                guide_view(ui, section);
             });
             if copy {
                 self.copy_diagnostics();
@@ -1392,6 +1395,119 @@ impl BrewcatApp {
         }
         self.show_about = about_open;
     }
+}
+
+/// The usage guide: a menu of sections on the left and the chosen one on the right.
+fn guide_view(ui: &mut egui::Ui, selected: &mut usize) {
+    let p = theme::palette(ui);
+    let sections = guide::sections();
+    *selected = (*selected).min(sections.len().saturating_sub(1));
+    let height = ui.available_height().max(320.0);
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            ui.set_width(150.0);
+            ui.set_min_height(height);
+            ui.label(RichText::new(format!("brewcat {VERSION}")).weak());
+            ui.add_space(4.0);
+            for (i, section) in sections.iter().enumerate() {
+                if category_row(ui, &section.title, None, *selected == i, p).clicked() {
+                    *selected = i;
+                }
+            }
+        });
+        ui.separator();
+        ui.vertical(|ui| {
+            egui::ScrollArea::vertical().id_salt(("guide", *selected)).max_height(height).auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_max_width(ui.available_width().min(680.0));
+                if let Some(section) = sections.get(*selected) {
+                    ui.label(RichText::new(&section.title).size(22.0).strong());
+                    ui.add_space(6.0);
+                    for block in &section.blocks {
+                        guide_block(ui, block, p);
+                    }
+                }
+                ui.add_space(12.0);
+            });
+        });
+    });
+}
+
+/// Draw one piece of the guide.
+fn guide_block(ui: &mut egui::Ui, block: &guide::Block, p: theme::Palette) {
+    use guide::Block;
+    match block {
+        Block::Heading(text) => {
+            ui.add_space(12.0);
+            ui.label(RichText::new(text).size(16.0).strong());
+            ui.add_space(2.0);
+        }
+        Block::Para(text) => {
+            ui.add(egui::Label::new(guide_text(ui, text, p)).wrap());
+            ui.add_space(4.0);
+        }
+        Block::Step(n, text) => {
+            ui.horizontal_top(|ui| {
+                ui.add_sized([22.0, 18.0], egui::Label::new(RichText::new(format!("{n}.")).strong().color(p.accent)));
+                ui.add(egui::Label::new(guide_text(ui, text, p)).wrap());
+            });
+            ui.add_space(2.0);
+        }
+        Block::Bullet(text) => {
+            ui.horizontal_top(|ui| {
+                ui.add_sized([22.0, 18.0], egui::Label::new(RichText::new("•").color(p.weak)));
+                ui.add(egui::Label::new(guide_text(ui, text, p)).wrap());
+            });
+        }
+        Block::Tip(text) => {
+            ui.add_space(4.0);
+            egui::Frame::new().fill(p.accent_soft).corner_radius(6.0).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(guide_text(ui, text, p)).wrap());
+            });
+            ui.add_space(4.0);
+        }
+        Block::Key(keys, what) => {
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui(egui::vec2(190.0, 0.0), |ui| {
+                    ui.set_min_width(190.0);
+                    ui.label(RichText::new(keys).monospace().strong());
+                });
+                ui.add(egui::Label::new(what.as_str()).wrap());
+            });
+        }
+        Block::Code(text) => {
+            egui::Frame::new()
+                .fill(p.log_bg)
+                .stroke(egui::Stroke::new(1.0, p.line))
+                .corner_radius(5.0)
+                .inner_margin(egui::Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(text).monospace().color(p.log_cmd)).selectable(true));
+                });
+        }
+    }
+}
+
+/// Text of the guide with `code` spans drawn in monospace.
+fn guide_text(ui: &egui::Ui, text: &str, p: theme::Palette) -> egui::text::LayoutJob {
+    let body = TextStyle::Body.resolve(ui.style());
+    let mono = TextStyle::Monospace.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::default();
+    for (i, part) in text.split('`').enumerate().filter(|(_, part)| !part.is_empty()) {
+        let code = i % 2 == 1;
+        job.append(
+            part,
+            0.0,
+            egui::text::TextFormat {
+                font_id: if code { mono.clone() } else { body.clone() },
+                color: if code { p.log_cmd } else { p.text },
+                background: if code { p.hover } else { egui::Color32::TRANSPARENT },
+                ..Default::default()
+            },
+        );
+    }
+    job
 }
 
 /// The id of the search box (the shortcuts focus it from outside the top bar).

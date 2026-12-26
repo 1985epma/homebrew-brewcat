@@ -1280,3 +1280,46 @@ fn command_1_2_3_switch_tabs_and_command_r_reads_what_is_installed() {
     assert!(app.loading_installed, "Cmd+R starts reading brew list");
     pump(&mut app, |a| a.installed_known);
 }
+
+// ───────────────────────── the usage guide in the Help window ─────────────────────────
+
+#[test]
+fn every_section_of_the_guide_draws_in_both_themes_and_at_small_sizes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path(), None);
+    let ctx = app.ctx.clone();
+    crate::gui::theme::apply(&ctx);
+    app.show_help = true;
+    let count = crate::guide::sections().len();
+    assert!(count >= 6);
+    for theme in [egui::Theme::Dark, egui::Theme::Light] {
+        ctx.set_theme(theme);
+        for section in 0..count {
+            app.help_section = section;
+            frame_at(&ctx, &mut app, 1180.0, 720.0);
+            frame_at(&ctx, &mut app, 700.0, 520.0);
+            assert!(app.show_help && app.help_section == section);
+        }
+    }
+}
+
+#[test]
+fn a_section_index_out_of_range_is_clamped_instead_of_panicking() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path(), None);
+    let ctx = app.ctx.clone();
+    app.show_help = true;
+    app.help_section = 999;
+    frame(&ctx, &mut app);
+    assert_eq!(app.help_section, crate::guide::sections().len() - 1);
+}
+
+#[test]
+fn f1_opens_the_guide() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path(), None);
+    let ctx = app.ctx.clone();
+    assert!(!app.show_help);
+    key_frame(&ctx, &mut app, egui::Key::F1, egui::Modifiers::NONE, None);
+    assert!(app.show_help);
+}

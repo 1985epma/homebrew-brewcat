@@ -11,6 +11,7 @@ pub mod doctor;
 pub mod extras_core;
 #[cfg(feature = "gui")]
 pub mod gui;
+pub mod guide;
 pub mod help_text;
 pub mod launcher;
 pub mod logo;
