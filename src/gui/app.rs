@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align, Layout, RichText, Sense, TextStyle};
+use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, TextStyle};
 use egui_extras::{Column, TableBuilder};
 
 use crate::brewenv;
@@ -16,8 +16,8 @@ use crate::catalog::Item;
 use crate::gui::dialogs::{self, Answer, Dialog, Then};
 use crate::gui::extras::{McpState, SkillsState};
 use crate::gui::state::{
-    ALL, CloseAction, InstallOutcome, InstallRequest, KITS, Model, Obj, PROFILES, Row, batch_summary, brew_line, claim_welcome,
-    close_action, page_url, rosetta_flag, rosetta_present, rosetta_wanted, system,
+    ALL, CloseAction, InstallOutcome, InstallRequest, KITS, Model, Obj, PROFILES, Row, SortKey, StatusFilter, batch_summary, brew_line,
+    claim_welcome, close_action, page_url, rosetta_flag, rosetta_present, rosetta_wanted, system,
 };
 use crate::gui::theme;
 use crate::gui::worker::{self, Msg, Notifier};
@@ -70,6 +70,24 @@ fn default_plan_fn() -> PlanFn {
     })
 }
 
+/// A short message that fades after a few seconds (the end of a batch).
+#[derive(Debug, Clone)]
+pub struct Toast {
+    pub text: String,
+    pub ok: bool,
+    pub until: Instant,
+}
+
+/// What the "⋯" menu of a table row can do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowAction {
+    Install,
+    Uninstall,
+    ToggleList,
+    CopyCommand,
+    OpenPage,
+}
+
 pub struct BrewcatApp {
     pub ctx: egui::Context,
     pub tx: mpsc::Sender<Msg>,
@@ -93,6 +111,9 @@ pub struct BrewcatApp {
     pub show_about: bool,
     /// The log panel is open. It starts closed and opens by itself when brew runs.
     pub log_open: bool,
+    /// Why the installed list could not be read (shown as a banner until it can).
+    pub installed_error: Option<String>,
+    pub toast: Option<Toast>,
     pub about_os: String,
     pub about_brew: String,
     pub skills: SkillsState,
@@ -137,6 +158,8 @@ impl BrewcatApp {
             show_help: false,
             show_about: false,
             log_open: false,
+            installed_error: None,
+            toast: None,
             about_os: "checking…".to_string(),
             about_brew: "checking…".to_string(),
             skills: SkillsState::new(),
@@ -171,6 +194,12 @@ impl BrewcatApp {
 
     pub fn set_status(&mut self, text: impl Into<String>) {
         self.status = text.into();
+    }
+
+    /// Show a message in the corner for a few seconds (longer for a failure, which needs reading).
+    pub fn toast(&mut self, text: String, ok: bool) {
+        let secs = if ok { 4 } else { 10 };
+        self.toast = Some(Toast { text, ok, until: Instant::now() + Duration::from_secs(secs) });
     }
 
     pub fn copy(&mut self, text: String) {
@@ -216,8 +245,12 @@ impl BrewcatApp {
     pub fn handle(&mut self, msg: Msg) {
         match msg {
             Msg::Log(tag, text) => self.log(tag, &text),
-            Msg::Installed(installed) => self.model.set_installed(installed),
+            Msg::Installed(installed) => {
+                self.installed_error = None;
+                self.model.set_installed(installed);
+            }
             Msg::InstalledFailed(why) => {
+                self.installed_error = Some(why.clone());
                 // keep the list already shown: an unreadable list must not turn every package into "not installed"
                 self.log(Tag::Err, &format!("Warning: {why}. Installed marks may be out of date.\n"));
                 self.set_status(format!("⚠ {why}"));
@@ -245,6 +278,8 @@ impl BrewcatApp {
                 let summary = batch_summary(&result, cancelled);
                 self.failed_cmds = summary.failed_cmds;
                 self.log(Tag::Info, &summary.log);
+                let ok = !summary.line.starts_with('✗');
+                self.toast(summary.line.clone(), ok);
                 self.set_status(summary.line);
                 self.finish();
             }
@@ -654,6 +689,7 @@ impl BrewcatApp {
             }
         });
         self.windows(&ctx);
+        self.draw_toast(&ctx);
         if let Some(dialog) = self.dialogs.front_mut()
             && let Some(answer) = dialogs::show(&ctx, dialog)
         {
@@ -689,6 +725,30 @@ impl BrewcatApp {
             self.tab = Tab::Packages;
             ctx.memory_mut(|m| m.request_focus(search_id()));
         }
+    }
+
+    fn draw_toast(&mut self, ctx: &egui::Context) {
+        let Some(toast) = self.toast.clone() else { return };
+        let now = Instant::now();
+        if now >= toast.until {
+            self.toast = None;
+            return;
+        }
+        let p = theme::palette_for(ctx.global_style().visuals.dark_mode);
+        let edge = if toast.ok { p.ok } else { p.danger };
+        egui::Area::new(egui::Id::unique("brewcat-toast"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -48.0])
+            .show(ctx, |ui| {
+                egui::Frame::new().fill(p.panel).stroke(egui::Stroke::new(1.0, edge)).corner_radius(8.0).inner_margin(10.0).show(
+                    ui,
+                    |ui| {
+                        ui.set_max_width(420.0);
+                        ui.add(egui::Label::new(RichText::new(&toast.text).color(p.text)).wrap());
+                    },
+                );
+            });
+        ctx.request_repaint_after(toast.until - now);
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
@@ -803,6 +863,8 @@ impl BrewcatApp {
     // ───────────────────────── Packages tab ─────────────────────────
     fn packages_tab(&mut self, ui: &mut egui::Ui) {
         let mut profile_changed = false;
+        let mut new_filter: Option<StatusFilter> = None;
+        let p = theme::palette(ui);
         ui.horizontal(|ui| {
             ui.label("Profile:");
             egui::ComboBox::from_id_salt("profile").width(230.0).selected_text(self.model.profile_label.clone()).show_ui(ui, |ui| {
@@ -816,6 +878,12 @@ impl BrewcatApp {
                     profile_changed |= ui.selectable_value(&mut self.model.platform, p.to_string(), p).changed();
                 }
             });
+            ui.add_space(14.0);
+            for chip in StatusFilter::CHIPS {
+                if ui.selectable_label(self.model.filter == chip, chip.label()).clicked() {
+                    new_filter = Some(chip);
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let n = self.model.rows.len();
                 ui.label(RichText::new(format!("{n} {}", if n == 1 { "result" } else { "results" })).weak());
@@ -825,12 +893,16 @@ impl BrewcatApp {
         if profile_changed {
             self.on_profile();
         }
+        if let Some(f) = new_filter {
+            self.model.set_filter(f);
+        }
+        self.installed_banner(ui, p);
 
         let mut picked_category: Option<String> = None;
         egui::Panel::left("categories").resizable(true).default_size(190.0).min_size(120.0).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("categories").auto_shrink([false, false]).show(ui, |ui| {
                 for c in self.model.category_entries() {
-                    if ui.selectable_label(self.model.category == c, &c).clicked() {
+                    if category_row(ui, &c, self.model.count(&c), self.model.category == c, p).clicked() {
                         picked_category = Some(c);
                     }
                 }
@@ -846,11 +918,48 @@ impl BrewcatApp {
         self.ensure_desc();
     }
 
+    /// A red strip above the table when what is installed could not be read, with a way to try again.
+    fn installed_banner(&mut self, ui: &mut egui::Ui, p: theme::Palette) {
+        let Some(why) = self.installed_error.clone() else { return };
+        let (mut retry, mut dismiss) = (false, false);
+        egui::Frame::new().fill(p.danger_soft).stroke(egui::Stroke::new(1.0, p.danger)).corner_radius(6.0).inner_margin(8.0).show(
+            ui,
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("⚠").color(p.danger));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Could not read what is installed ({why}). The marks below may be out of date."))
+                                .color(p.text),
+                        )
+                        .truncate(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        dismiss = ui.button("Dismiss").clicked();
+                        retry = ui.button("Retry").clicked();
+                    });
+                });
+            },
+        );
+        ui.add_space(4.0);
+        if retry {
+            self.refresh_installed();
+        }
+        if dismiss {
+            self.installed_error = None;
+        }
+    }
+
     fn table(&mut self, ui: &mut egui::Ui) {
         let selected = self.model.selected.clone();
         let kind_header = if self.model.category == KITS { "Items" } else { "Type" };
         let p = theme::palette(ui);
         let (mut clicked, mut double): (Option<String>, bool) = (None, false);
+        let mut sort_click: Option<SortKey> = None;
+        let mut row_action: Option<(String, RowAction)> = None;
+        let sort = self.model.sort;
+        let can = self.brew.is_some() && !self.busy && !self.planning;
+        let cart = &self.model.cart;
         let rows: &[Row] = &self.model.rows;
         let ctx = ui.ctx().clone();
         ui.scope(|ui| {
@@ -864,13 +973,38 @@ impl BrewcatApp {
                 .sense(Sense::click())
                 .column(Column::exact(34.0))
                 .column(Column::initial(170.0).at_least(80.0).clip(true))
-                .column(Column::initial(66.0).at_least(40.0).clip(true))
+                .column(Column::initial(76.0).at_least(56.0).clip(true))
                 .column(Column::initial(150.0).at_least(60.0).clip(true))
                 .column(Column::remainder().at_least(120.0).clip(true))
+                .column(Column::exact(30.0))
                 .header(24.0, |mut header| {
-                    for title in ["", "Package", kind_header, "Category", "Description"] {
+                    for (title, key) in [
+                        ("●", Some(SortKey::Status)),
+                        ("Package", Some(SortKey::Name)),
+                        (kind_header, Some(SortKey::Type)),
+                        ("Category", Some(SortKey::Category)),
+                        ("Description", None),
+                        ("", None),
+                    ] {
                         header.col(|ui| {
-                            ui.strong(title);
+                            let Some(key) = key else {
+                                ui.strong(title);
+                                return;
+                            };
+                            let arrow = match sort {
+                                Some((k, true)) if k == key => " ▲",
+                                Some((k, false)) if k == key => " ▼",
+                                _ => "",
+                            };
+                            let label = if key == SortKey::Status {
+                                RichText::new(format!("●{arrow}")).size(9.0).color(p.weak)
+                            } else {
+                                RichText::new(format!("{title}{arrow}")).strong()
+                            };
+                            let head = ui.add(egui::Label::new(label).sense(Sense::click()));
+                            if head.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Click to sort").clicked() {
+                                sort_click = Some(key);
+                            }
                         });
                     }
                 })
@@ -883,14 +1017,17 @@ impl BrewcatApp {
                         row.col(|ui| {
                             ui.add(egui::Label::new(text(&r.name)).truncate());
                         });
-                        row.col(|ui| {
-                            ui.add(egui::Label::new(text(&r.kind)).truncate());
-                        });
+                        row.col(|ui| kind_cell(ui, r, p));
                         row.col(|ui| {
                             ui.add(egui::Label::new(text(&r.category)).truncate());
                         });
                         row.col(|ui| {
                             ui.add(egui::Label::new(text(&r.desc)).truncate());
+                        });
+                        row.col(|ui| {
+                            if let Some(action) = row_menu(ui, r, can, cart, p) {
+                                row_action = Some((r.obj.id(), action));
+                            }
                         });
                         let response = row.response();
                         if response.hovered() {
@@ -905,8 +1042,15 @@ impl BrewcatApp {
                     });
                 });
         });
+        if let Some(key) = sort_click {
+            self.model.toggle_sort(key);
+        }
         if let Some(id) = clicked {
             self.model.selected = Some(id);
+        }
+        if let Some((id, action)) = row_action {
+            self.model.selected = Some(id);
+            self.run_row_action(action);
         }
         if double && let Some(obj) = self.model.selected_obj().cloned() {
             self.model.toggle_cart(&obj);
@@ -977,19 +1121,35 @@ impl BrewcatApp {
             Obj::Item(_) => "Add to list",
         };
         if ui.add(full(cart_label)).clicked() {
-            self.model.toggle_cart(&row.obj);
+            self.run_row_action(RowAction::ToggleList);
         }
         if ui.add(full("Copy command")).clicked() {
-            let text = self.model.command_text(&row.obj);
-            self.copy(text);
-            self.log(Tag::Info, "Command copied to clipboard.\n");
+            self.run_row_action(RowAction::CopyCommand);
         }
-        if ui.add_enabled(can && !is_kit, full("Open page")).clicked()
-            && let Obj::Item(item) = &row.obj
-        {
-            self.open_url(page_url(item));
+        if ui.add_enabled(can && !is_kit, full("Open page")).clicked() {
+            self.run_row_action(RowAction::OpenPage);
         }
         self.cart_box(ui);
+    }
+
+    /// Do something to the selected row: the buttons of the details panel and the "⋯" menu of a row share this.
+    pub fn run_row_action(&mut self, action: RowAction) {
+        let Some(obj) = self.model.selected_obj().cloned() else { return };
+        match action {
+            RowAction::Install => self.install_selected(),
+            RowAction::Uninstall => self.uninstall_selected(),
+            RowAction::ToggleList => self.model.toggle_cart(&obj),
+            RowAction::CopyCommand => {
+                let text = self.model.command_text(&obj);
+                self.copy(text);
+                self.log(Tag::Info, "Command copied to clipboard.\n");
+            }
+            RowAction::OpenPage => {
+                if let Obj::Item(item) = &obj {
+                    self.open_url(page_url(item));
+                }
+            }
+        }
     }
 
     fn cart_box(&mut self, ui: &mut egui::Ui) {
@@ -1086,6 +1246,76 @@ impl BrewcatApp {
 /// The id of the search box (the shortcuts focus it from outside the top bar).
 pub fn search_id() -> egui::Id {
     egui::Id::unique("brewcat-search")
+}
+
+/// A category of the list: its name and, to the right, how many entries it has.
+fn category_row(ui: &mut egui::Ui, name: &str, count: Option<usize>, selected: bool, p: theme::Palette) -> egui::Response {
+    let height = ui.spacing().interact_size.y;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::click());
+    let painter = ui.painter().with_clip_rect(rect);
+    if selected {
+        painter.rect_filled(rect, 5.0, p.accent_soft);
+    } else if response.hovered() {
+        painter.rect_filled(rect, 5.0, p.hover);
+    }
+    let font = TextStyle::Body.resolve(ui.style());
+    painter.text(rect.left_center() + egui::vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, name, font.clone(), p.text);
+    if let Some(n) = count {
+        let small = egui::FontId::proportional(font.size - 2.0);
+        painter.text(rect.right_center() - egui::vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, n.to_string(), small, p.weak);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The Type cell: a small coloured pill for a cask or a formula, plain text for anything else (a kit's "2/5").
+fn kind_cell(ui: &mut egui::Ui, r: &Row, p: theme::Palette) {
+    let (fg, bg) = match (&r.obj, r.kind.as_str()) {
+        (Obj::Item(_), "cask") => (p.cask, p.cask_bg),
+        (Obj::Item(_), "formula") => (p.formula, p.formula_bg),
+        _ => {
+            ui.add(egui::Label::new(&r.kind).truncate());
+            return;
+        }
+    };
+    egui::Frame::new().fill(bg).corner_radius(9.0).inner_margin(egui::Margin::symmetric(7, 1)).show(ui, |ui| {
+        ui.add(egui::Label::new(RichText::new(&r.kind).size(11.0).color(fg)).truncate());
+    });
+}
+
+/// The "⋯" at the end of a row. Returns what was picked.
+fn row_menu(ui: &mut egui::Ui, r: &Row, can: bool, cart: &std::collections::BTreeSet<String>, p: theme::Palette) -> Option<RowAction> {
+    let mut picked = None;
+    let visuals = &mut ui.style_mut().visuals.widgets;
+    for w in [&mut visuals.inactive, &mut visuals.noninteractive] {
+        w.weak_bg_fill = Color32::TRANSPARENT;
+        w.bg_stroke = egui::Stroke::NONE;
+    }
+    ui.menu_button(RichText::new("⋯").color(p.weak), |ui| {
+        let (is_kit, in_list) = match &r.obj {
+            Obj::Kit(_) => (true, false),
+            Obj::Item(i) => (false, cart.contains(&i.key())),
+        };
+        let mut item = |ui: &mut egui::Ui, enabled: bool, label: &str, action: RowAction| {
+            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                picked = Some(action);
+                ui.close();
+            }
+        };
+        item(ui, can, if is_kit { "Install kit" } else { "Install" }, RowAction::Install);
+        item(ui, can && !is_kit && r.installed, "Uninstall", RowAction::Uninstall);
+        let list = if is_kit {
+            "Add kit to list"
+        } else if in_list {
+            "Remove from list"
+        } else {
+            "Add to list"
+        };
+        item(ui, true, list, RowAction::ToggleList);
+        ui.separator();
+        item(ui, true, "Copy command", RowAction::CopyCommand);
+        item(ui, !is_kit, "Open page", RowAction::OpenPage);
+    });
+    picked
 }
 
 /// The first cell of a row: a green dot when installed, a ring when not, a cart when it is in the list.

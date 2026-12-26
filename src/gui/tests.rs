@@ -1005,3 +1005,157 @@ fn escape_clears_the_search() {
     frame(&ctx, &mut app);
     assert!(app.model.search.is_empty(), "Esc empties the search");
 }
+
+// ───────────────────────── phase 2 of the redesign: filter, sort, counts, row menu, banner, toast ─────────────────────────
+use crate::gui::app::RowAction;
+use crate::gui::state::{ALL, Installed, SortKey, StatusFilter};
+
+/// An app that has two known packages installed (a formula and a cask of the catalog).
+fn app_with_installed(dir: &Path) -> (BrewcatApp, String, String) {
+    let mut app = app_in(dir, Some("/fake/brew".into()));
+    let f = catalog().items.iter().find(|i| i.kind == Kind::Formula && i.on(&app.model.platform)).unwrap().name.clone();
+    let c = catalog().items.iter().find(|i| i.kind == Kind::Cask && i.on(&app.model.platform)).unwrap().name.clone();
+    app.model.set_installed(Installed { formula: [f.clone()].into(), cask: [c.clone()].into() });
+    (app, f, c)
+}
+
+#[test]
+fn the_status_chips_filter_the_rows_and_the_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, f, c) = app_with_installed(dir.path());
+    let all = app.model.rows.len();
+    assert_eq!(app.model.count(ALL), Some(all));
+
+    app.model.set_filter(StatusFilter::Installed);
+    let names: Vec<&str> = app.model.rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(app.model.rows.len(), 2, "{names:?}");
+    assert!(names.contains(&f.as_str()) && names.contains(&c.as_str()));
+    assert!(app.model.rows.iter().all(|r| r.installed));
+    assert_eq!(app.model.count(ALL), Some(2));
+
+    app.model.set_filter(StatusFilter::NotInstalled);
+    assert_eq!(app.model.rows.len(), all - 2);
+    assert!(app.model.rows.iter().all(|r| !r.installed));
+
+    app.model.set_filter(StatusFilter::All);
+    assert_eq!(app.model.rows.len(), all);
+}
+
+#[test]
+fn category_counts_match_what_the_category_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path(), None);
+    for cat in app.model.category_entries() {
+        let Some(n) = app.model.count(&cat) else { continue };
+        app.on_category(cat.clone());
+        assert_eq!(app.model.rows.len(), n, "category {cat}");
+    }
+    // The search narrows the counts too.
+    app.on_category(ALL.to_string());
+    let before = app.model.count(ALL).unwrap();
+    app.model.search = "terraform".to_string();
+    app.model.refresh();
+    assert!(app.model.count(ALL).unwrap() < before);
+    assert_eq!(app.model.count(ALL), Some(app.model.rows.len()));
+}
+
+#[test]
+fn a_header_click_sorts_up_then_down_then_back_to_the_natural_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, f, _) = app_with_installed(dir.path());
+    let natural: Vec<String> = app.model.rows.iter().map(|r| r.name.clone()).collect();
+
+    app.model.toggle_sort(SortKey::Name);
+    assert_eq!(app.model.sort, Some((SortKey::Name, true)));
+    let up: Vec<String> = app.model.rows.iter().map(|r| r.name.to_lowercase()).collect();
+    assert!(up.windows(2).all(|w| w[0] <= w[1]));
+
+    app.model.toggle_sort(SortKey::Name);
+    assert_eq!(app.model.sort, Some((SortKey::Name, false)));
+    let down: Vec<String> = app.model.rows.iter().map(|r| r.name.to_lowercase()).collect();
+    assert!(down.windows(2).all(|w| w[0] >= w[1]));
+
+    app.model.toggle_sort(SortKey::Name);
+    assert_eq!(app.model.sort, None);
+    assert_eq!(app.model.rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>(), natural);
+
+    // The status column puts what is installed first; another column starts over at ascending.
+    app.model.toggle_sort(SortKey::Status);
+    assert!(app.model.rows[0].installed && app.model.rows[1].installed && !app.model.rows[2].installed);
+    assert!(app.model.rows.iter().any(|r| r.name == f));
+    app.model.toggle_sort(SortKey::Category);
+    assert_eq!(app.model.sort, Some((SortKey::Category, true)));
+}
+
+#[test]
+fn the_row_menu_acts_on_the_row_it_was_opened_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path(), Some("/fake/brew".into()));
+    let second = app.model.rows[1].clone();
+    app.model.selected = Some(second.obj.id());
+    app.run_row_action(RowAction::ToggleList);
+    assert!(app.model.cart.contains(&match &second.obj {
+        Obj::Item(i) => i.key(),
+        Obj::Kit(_) => unreachable!(),
+    }));
+    app.run_row_action(RowAction::ToggleList);
+    assert!(app.model.cart.is_empty());
+    app.run_row_action(RowAction::CopyCommand);
+    assert!(app.last_copied.as_deref().is_some_and(|t| t.contains("brew install")));
+    // Nothing selected: nothing happens.
+    app.model.selected = None;
+    app.run_row_action(RowAction::CopyCommand);
+}
+
+#[test]
+fn an_unreadable_installed_list_shows_a_banner_until_it_can_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path(), Some("/fake/brew".into()));
+    let ctx = app.ctx.clone();
+    app.handle(Msg::InstalledFailed("brew list exited 1".into()));
+    assert_eq!(app.installed_error.as_deref(), Some("brew list exited 1"));
+    frame(&ctx, &mut app);
+    app.handle(Msg::Installed(Installed::default()));
+    assert!(app.installed_error.is_none());
+    frame(&ctx, &mut app);
+}
+
+#[test]
+fn the_end_of_a_batch_raises_a_toast_that_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let brew = fake_brew(dir.path(), "*) echo ok ;;");
+    let mut app = app_in(dir.path(), Some(brew));
+    let ctx = app.ctx.clone();
+    app.run_brew(vec![v(&["update"])]);
+    pump(&mut app, |a| a.toast.is_some());
+    let toast = app.toast.clone().unwrap();
+    assert!(toast.ok && toast.text.starts_with('✓'));
+    frame(&ctx, &mut app);
+    assert!(app.toast.is_some());
+    app.toast.as_mut().unwrap().until = Instant::now() - Duration::from_secs(1);
+    frame(&ctx, &mut app);
+    assert!(app.toast.is_none(), "an old toast is dropped");
+
+    app.toast("✗ 1 package failed: x".to_string(), false);
+    assert!(app.toast.as_ref().unwrap().until > Instant::now() + Duration::from_secs(5), "a failure stays longer");
+}
+
+#[test]
+fn the_new_widgets_draw_in_every_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _, _) = app_with_installed(dir.path());
+    let ctx = app.ctx.clone();
+    crate::gui::theme::apply(&ctx);
+    app.installed_error = Some("brew list exited 1".into());
+    app.toast("✓ Done.".into(), true);
+    for filter in StatusFilter::CHIPS {
+        app.model.set_filter(filter);
+        for key in [SortKey::Status, SortKey::Name, SortKey::Type, SortKey::Category] {
+            app.model.toggle_sort(key);
+            for cat in [ALL.to_string(), KITS.to_string(), CART.to_string()] {
+                app.on_category(cat);
+                frame(&ctx, &mut app);
+            }
+        }
+    }
+}
