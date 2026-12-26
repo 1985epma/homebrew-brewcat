@@ -899,3 +899,20 @@ fn a_double_click_on_a_row_adds_it_to_my_list() {
         app.model.cart
     );
 }
+
+#[test]
+fn an_unreadable_installed_list_keeps_the_marks_and_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let ok = fake_brew(dir.path(), "list) case \"$2\" in --formula) printf 'git\\n' ;; *) ;; esac ;;");
+    let mut app = app_in(dir.path(), Some(ok));
+    app.refresh_installed();
+    pump(&mut app, |a| a.model.installed.has(Kind::Formula, "git"));
+
+    // brew now fails: git must stay marked as installed, with a warning instead of a silent blank list
+    let failing = tempfile::tempdir().unwrap();
+    app.brew = Some(fake_brew(failing.path(), "list) exit 1 ;;"));
+    app.refresh_installed();
+    pump(&mut app, |a| a.log_text.contains("could not read the installed"));
+    assert!(app.model.installed.has(Kind::Formula, "git"));
+    assert!(app.status.starts_with("⚠ could not read the installed"));
+}

@@ -20,6 +20,8 @@ use crate::sys;
 pub enum Msg {
     Log(Tag, String),
     Installed(Installed),
+    /// The installed list could not be read: the window keeps what it showed and says why.
+    InstalledFailed(String),
     /// The install plan is ready (`text` is None when it could not be computed: ask the plain question).
     PlanReady {
         title: String,
@@ -74,14 +76,18 @@ fn brew_output(brew: &str, args: &[&str], secs: u64) -> Option<String> {
     sys::run_capture(&brewenv::brew_command(brew, args), &[], Duration::from_secs(secs)).ok().map(|c| c.stdout)
 }
 
-/// `brew list` for formulae and casks. A list that cannot be read is empty.
-pub fn read_installed(brew: &str) -> Installed {
-    let list = |kind: &str| -> std::collections::HashSet<String> {
-        brew_output(brew, &["list", &format!("--{kind}"), "-1"], 60)
-            .map(|out| out.split_whitespace().map(String::from).collect())
-            .unwrap_or_default()
+/// `brew list` for formulae and casks. A list that cannot be read (brew fails, times out or cannot start) is an
+/// error, never an empty list: "nothing installed" and "could not tell" must look different to the window.
+pub fn read_installed(brew: &str) -> Result<Installed, String> {
+    let list = |kind: &str| -> Result<std::collections::HashSet<String>, String> {
+        let argv = brewenv::brew_command(brew, &["list", &format!("--{kind}"), "-1"]);
+        match sys::run_capture(&argv, &[], Duration::from_secs(60)) {
+            Ok(c) if c.code == 0 => Ok(c.stdout.split_whitespace().map(String::from).collect()),
+            Ok(c) => Err(format!("could not read the installed {kind} list (brew exited with {})", c.code)),
+            Err(e) => Err(format!("could not read the installed {kind} list: {e}")),
+        }
     };
-    Installed { formula: list("formula"), cask: list("cask") }
+    Ok(Installed { formula: list("formula")?, cask: list("cask")? })
 }
 
 /// Packages of all of Homebrew whose name has every word of `q` and that are not in the curated catalog.
@@ -309,10 +315,18 @@ mod tests {
     fn installed_lists_are_read_per_kind() {
         let dir = tempfile::tempdir().unwrap();
         let brew = fake_brew(dir.path(), "list) case \"$2\" in --formula) printf 'git\\njq\\n' ;; *) printf 'iterm2\\n' ;; esac ;;");
-        let got = read_installed(&brew);
+        let got = read_installed(&brew).unwrap();
         assert_eq!(got.formula.len(), 2);
         assert!(got.formula.contains("git") && got.cask.contains("iterm2"));
-        assert_eq!(read_installed("/no/such/brew"), Installed::default());
+        assert!(read_installed("/no/such/brew").unwrap_err().contains("could not read the installed formula list"));
+        // brew starts but fails: that is an error too, not "nothing installed"
+        let failing = tempfile::tempdir().unwrap();
+        let bad = fake_brew(failing.path(), "list) exit 1 ;;");
+        assert!(read_installed(&bad).unwrap_err().contains("exited with 1"));
+        // a clean, empty answer is a real "nothing installed"
+        let empty = tempfile::tempdir().unwrap();
+        let none = fake_brew(empty.path(), "list) ;;");
+        assert_eq!(read_installed(&none), Ok(Installed::default()));
     }
 
     #[test]
