@@ -1,0 +1,119 @@
+# Getting started
+brewcat is a visual catalog of Homebrew packages, AI skills and MCP servers. You browse, pick what you need and install it with a click. Nothing is installed until you confirm.
+
+## Your first install
+1. Pick your profile at the top of the Packages tab (Dev, SRE/Cloud, Gamer…). It narrows the catalog, the categories and the kits to what you do.
+2. Find a package: click a category on the left, or press ⌘K and type two or more letters.
+3. Click a row. The panel on the right shows what it is, the exact brew command and a link to its page.
+4. Click Install. brewcat lists what will happen and waits; click Install again to confirm, or Cancel to back out.
+5. Watch the log at the bottom (it opens by itself while brew runs). When it finishes, the status dot of the row turns green.
+> Not sure where to start? Open 📦 Kits for ready-made bundles, or ✨ Suggestions for packages that pair with what you already have.
+
+## The window at a glance
+- Top bar: the version, the search box (⌘K), this guide (? Help, or F1) and the ⋯ menu (Refresh status, brew update, About).
+- Tabs: Packages, Skills and MCP.
+- Left: the categories, each with a count. Under about 880 px wide this becomes a drop-down.
+- Centre: the table of packages. Click a column title to sort.
+- Right: details and actions for the selected row. Under about 700 px wide it is hidden; the ⋯ menu at the end of each row has the same actions.
+- Bottom: the status line, Copy log, Retry failed and ▸ Log (the command output).
+
+## Before you start
+- Homebrew must be installed (https://brew.sh). If it is missing, the status at the top right says "brew NOT found".
+- Casks (desktop apps) exist only on macOS. On Linux the catalog shows formulae only.
+- Something odd? Run `brewcat doctor` in a terminal: it checks this machine and prints the fixes.
+
+# Packages
+## Finding packages
+- Profile: filters the catalog, the categories, the kits and the suggestions. "All" shows everything.
+- Platform: mac or linux. Switch it to see what is available on the other system.
+- Categories: ★ All, ✨ Suggestions, 📦 Kits, 🛒 My list, 🔎 Homebrew search, then topic areas. The number beside each follows your profile, platform, search and filter.
+- Search: type two or more letters in the top bar. It matches name, description and tags of the curated catalog, and also any package in Homebrew (via `brew search`), listed under 🔎 Homebrew search and at the end of ★ All.
+- Esc clears the search.
+
+## Reading the table
+- First column: green dot = installed, empty ring = not installed, 🛒 = in your list. While brewcat reads what is installed, the dots pulse grey.
+- Type: a badge tells formula (command-line tool) from cask (desktop app).
+- Filters: "All / Installed / Not installed" next to the platform.
+- Sorting: click a column title once for ascending, twice for descending, three times to return to the natural order.
+- When a view is empty, it says why and offers a way out (clear the search, look in all of Homebrew, show every status).
+
+## Installing and removing
+- Install and Uninstall are in the details panel and in the ⋯ menu of each row. Both ask for confirmation first.
+- Copy command puts the brew command on your clipboard, so you can run it in a terminal instead.
+- Open page opens the package page on formulae.brew.sh, to read about it before installing.
+- If some packages fail, the status line lists them. Retry failed re-runs only those.
+- If a cask needs your administrator password, brewcat opens a native password dialog.
+
+## My list and Brewfiles
+- Add a package to your list with "Add to list", the ⋯ menu, or by double-clicking its row. Double-click again to remove it.
+- Open 🛒 My list to see everything you picked. Install list installs it all at once; Export Brewfile… saves it so you can restore the same setup elsewhere with `brew bundle --file=Brewfile`; Clear list empties it.
+
+## Kits and Suggestions
+- 📦 Kits are ready-made bundles (Terraform + AWS, Kubernetes Admin, Retro Gaming…). Click a kit to see its packages, then Install kit or Add kit to list.
+- ✨ Suggestions are packages you do not have yet that pair with what you do, each with the reason.
+
+# Skills
+Skills are folders with a SKILL.md that teach an AI assistant a task. This tab installs them for Claude, Kiro or VS Code.
+1. Type a GitHub repo (owner/repo or a URL, for example anthropics/skills) in the Source box, pick one from "presets", or click Browse… for a local folder.
+2. Click Scan. The skills found in the source are listed.
+3. Tick the skills you want (Select all / Select none help).
+4. In "Install to", tick the targets (Claude, Kiro, VS Code) and choose User (global) or Project. For Project, click Folder… and pick the project.
+5. Click Install selected skills and confirm. The confirmation shows the source, any warnings and the exact destination folders.
+## Where skills go
+- Claude: ~/.claude/skills, or <project>/.claude/skills
+- Kiro: ~/.kiro/skills, or <project>/.kiro/skills
+- VS Code: ~/.copilot/skills, or <project>/.github/skills
+> The C K V column shows where each skill is already installed for the scope you chose.
+
+# MCP servers
+MCP servers give an AI assistant tools such as file access, memory or a browser. This tab adds one to the configuration of Claude, Kiro or VS Code.
+1. Pick a preset (filesystem, memory, context7, playwright, fetch, git…), or fill in the form yourself.
+2. Check the server definition: Name, Command, Arguments, and Env as KEY=VALUE separated by commas.
+3. In "Install to", tick the targets and choose User (global) or Project.
+4. Click Install MCP server and confirm.
+## Where the config goes
+- Claude: ~/.claude.json, or <project>/.mcp.json
+- Kiro: ~/.kiro/settings/mcp.json, or <project>/.kiro/settings/mcp.json
+- VS Code: your user mcp.json, or <project>/.vscode/mcp.json
+> brewcat keeps a .bak copy of each config it edits. Most presets need node (npx) or uv (uvx); install them from the Packages tab.
+
+# Shortcuts
+@ ⌘K  or  Ctrl+K | Jump to the search box
+@ /  | The same, when you are not typing in a field
+@ Esc | Clear the search
+@ F1 | Open this guide
+@ ⌘1  ⌘2  ⌘3 | Packages, Skills and MCP tabs
+@ ⌘R | Re-read what is installed
+@ Double-click a row | Add it to, or remove it from, your list
+> Outside macOS use Ctrl instead of ⌘.
+
+# Terminal
+Everything the window does is also available without it. Run `brewcat --help` for the full list.
+## Common commands
+$ brewcat search kubernetes -p sre
+$ brewcat list -p sre -c "Cloud CLIs"
+$ brewcat kits
+$ brewcat install "DevOps & Cloud" --dry-run
+$ brewcat export "DevOps & Cloud" -o Brewfile
+$ brewcat doctor
+- Profiles are written in short form (sre, dev, gamer…); `brewcat profiles` lists them.
+- search, list and kits accept --json for scripts.
+- install asks before it does anything; --dry-run only shows the plan and --yes skips the question.
+- brewcat doctor --report prints Markdown you can paste into a GitHub issue. It hides your user name and shows your home folder as ~.
+- On macOS, brewcat --install-app (re)creates ~/Applications/brewcat.app so it appears in Launchpad and Spotlight.
+
+# Safety and fixes
+## Safety
+- brewcat always asks before it installs or removes anything, and shows the command output in the log.
+- The Copy diagnostics button at the top of this window copies a redacted report you can paste into an issue.
+## When something goes wrong
+- "brew NOT found": install Homebrew from https://brew.sh.
+- "Refusing to load formula … from untrusted tap": run `brew trust 1985epma/brewcat` once.
+- "Cannot install under Rosetta 2": brewcat already runs brew natively on Apple Silicon (arch -arm64).
+- macOS asks for Rosetta 2: brewcat offers to install it at startup, or run `softwareupdate --install-rosetta --agree-to-license`.
+- Not in Launchpad (macOS): run `brewcat` once, or `brewcat --install-app`.
+- The window does not open (Linux): it needs a graphical session (DISPLAY or WAYLAND_DISPLAY) and OpenGL or Vulkan drivers. `brewcat doctor` checks both, and the command line always works.
+- The status dots stay grey or an error banner appears: use Retry on the banner, or ⌘R.
+- A cask install fails after you cancel the password dialog: run the `brew install --cask …` command in a terminal (use Copy command).
+## Links
+- Source and issues: https://github.com/1985epma/homebrew-brewcat (MIT License)
