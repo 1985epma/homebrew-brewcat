@@ -213,6 +213,11 @@ impl BrewcatApp {
         match msg {
             Msg::Log(tag, text) => self.log(tag, &text),
             Msg::Installed(installed) => self.model.set_installed(installed),
+            Msg::InstalledFailed(why) => {
+                // keep the list already shown: an unreadable list must not turn every package into "not installed"
+                self.log(Tag::Err, &format!("Warning: {why}. Installed marks may be out of date.\n"));
+                self.set_status(format!("⚠ {why}"));
+            }
             Msg::PlanReady { title, text, cmds, fallback } => {
                 self.planning = false;
                 self.set_status("");
@@ -266,7 +271,12 @@ impl BrewcatApp {
             return;
         };
         let n = self.notifier();
-        std::thread::spawn(move || n.send(Msg::Installed(worker::read_installed(&brew))));
+        std::thread::spawn(move || {
+            n.send(match worker::read_installed(&brew) {
+                Ok(installed) => Msg::Installed(installed),
+                Err(why) => Msg::InstalledFailed(why),
+            })
+        });
     }
 
     /// The profile or platform changed: refill the category list (keeping the category when it still exists).
