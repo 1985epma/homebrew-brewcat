@@ -1162,3 +1162,121 @@ fn the_new_widgets_draw_in_every_view() {
         }
     }
 }
+
+// ───────────────────────── phase 3 of the redesign: empty states, skeleton, narrow windows, shortcuts ─────────────────────────
+use crate::gui::state::{Empty, PackagesLayout, SEARCH};
+
+fn frame_at(ctx: &egui::Context, app: &mut BrewcatApp, width: f32, height: f32) {
+    let raw =
+        egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height))), ..Default::default() };
+    ctx.run_ui(raw, |ui| app.draw(ui)).drop_without_applying_deltas();
+}
+
+#[test]
+fn the_empty_reason_says_why_there_is_nothing_to_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _, _) = app_with_installed(dir.path());
+
+    app.on_category(CART.to_string());
+    assert!(app.model.rows.is_empty());
+    assert_eq!(app.model.empty_reason(), Empty::MyList);
+
+    app.on_category(SEARCH.to_string());
+    assert_eq!(app.model.empty_reason(), Empty::HomebrewSearch);
+
+    app.on_category(ALL.to_string());
+    app.model.search = "zzzz-no-such-package".to_string();
+    app.model.refresh();
+    assert!(app.model.rows.is_empty());
+    assert_eq!(app.model.empty_reason(), Empty::NoMatch);
+
+    app.model.search.clear();
+    app.model.set_filter(StatusFilter::Installed);
+    app.model.installed = Installed::default();
+    app.model.refresh();
+    assert!(app.model.rows.is_empty());
+    assert_eq!(app.model.empty_reason(), Empty::Filtered);
+
+    app.model.set_filter(StatusFilter::All);
+    assert_eq!(app.model.empty_reason(), Empty::Category);
+}
+
+#[test]
+fn every_empty_state_and_every_width_draws() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _, _) = app_with_installed(dir.path());
+    let ctx = app.ctx.clone();
+    crate::gui::theme::apply(&ctx);
+    for (width, height) in [(1180.0, 720.0), (900.0, 600.0), (760.0, 560.0), (700.0, 520.0)] {
+        app.on_category(CART.to_string());
+        frame_at(&ctx, &mut app, width, height);
+        app.on_category(SEARCH.to_string());
+        frame_at(&ctx, &mut app, width, height);
+        app.on_category(ALL.to_string());
+        app.model.search = "zzzz-no-such-package".to_string();
+        app.model.refresh();
+        frame_at(&ctx, &mut app, width, height);
+        app.model.search.clear();
+        app.model.set_filter(StatusFilter::NotInstalled);
+        frame_at(&ctx, &mut app, width, height);
+        app.model.set_filter(StatusFilter::All);
+        app.model.select_first();
+        frame_at(&ctx, &mut app, width, height);
+        for tab in [Tab::Skills, Tab::Mcp, Tab::Packages] {
+            app.tab = tab;
+            frame_at(&ctx, &mut app, width, height);
+        }
+    }
+}
+
+#[test]
+fn narrow_windows_drop_the_side_panels_in_order() {
+    let wide = PackagesLayout::for_width(1100.0);
+    assert!(wide.side_categories && wide.details);
+    let medium = PackagesLayout::for_width(800.0);
+    assert!(!medium.side_categories && medium.details, "the category list becomes a drop-down first");
+    let narrow = PackagesLayout::for_width(640.0);
+    assert!(!narrow.side_categories && !narrow.details, "then the details panel goes");
+}
+
+#[test]
+fn the_status_column_shows_placeholders_until_the_first_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let brew = fake_brew(dir.path(), "list) echo wget ;;\n*) echo ok ;;");
+    let mut app = app_in(dir.path(), Some(brew));
+    let ctx = app.ctx.clone();
+    assert!(!app.loading_installed && !app.installed_known);
+    app.refresh_installed();
+    assert!(app.loading_installed);
+    frame(&ctx, &mut app);
+    pump(&mut app, |a| a.installed_known);
+    assert!(!app.loading_installed);
+    frame(&ctx, &mut app);
+
+    // A read that fails ends the loading too, and the marks stay "unknown" rather than "not installed".
+    let dir2 = tempfile::tempdir().unwrap();
+    let brew = fake_brew(dir2.path(), "list) echo boom >&2; exit 1 ;;\n*) echo ok ;;");
+    let mut failing = app_in(dir2.path(), Some(brew));
+    failing.refresh_installed();
+    pump(&mut failing, |a| a.installed_error.is_some());
+    assert!(!failing.loading_installed && !failing.installed_known);
+}
+
+#[test]
+fn command_1_2_3_switch_tabs_and_command_r_reads_what_is_installed() {
+    let dir = tempfile::tempdir().unwrap();
+    let brew = fake_brew(dir.path(), "*) echo ok ;;");
+    let mut app = app_in(dir.path(), Some(brew));
+    let ctx = app.ctx.clone();
+    frame(&ctx, &mut app);
+    key_frame(&ctx, &mut app, egui::Key::Num2, egui::Modifiers::COMMAND, None);
+    assert_eq!(app.tab, Tab::Skills);
+    key_frame(&ctx, &mut app, egui::Key::Num3, egui::Modifiers::COMMAND, None);
+    assert_eq!(app.tab, Tab::Mcp);
+    key_frame(&ctx, &mut app, egui::Key::Num1, egui::Modifiers::COMMAND, None);
+    assert_eq!(app.tab, Tab::Packages);
+    assert!(!app.loading_installed);
+    key_frame(&ctx, &mut app, egui::Key::R, egui::Modifiers::COMMAND, None);
+    assert!(app.loading_installed, "Cmd+R starts reading brew list");
+    pump(&mut app, |a| a.installed_known);
+}

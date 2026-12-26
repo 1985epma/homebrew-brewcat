@@ -178,6 +178,36 @@ impl StatusFilter {
     }
 }
 
+/// Why the table has nothing to show (the empty state words it and offers the way out).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Empty {
+    /// My list has nothing in it yet.
+    MyList,
+    /// Homebrew search without anything typed.
+    HomebrewSearch,
+    /// The search matches nothing.
+    NoMatch,
+    /// The status chip hides everything.
+    Filtered,
+    /// Nothing in this category (for this profile and platform).
+    Category,
+}
+
+/// Which parts of the Packages tab fit in a window this wide (the width of the tab, not of the window).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackagesLayout {
+    /// The category list as a side panel. Narrower: a drop-down next to the filters.
+    pub side_categories: bool,
+    /// The details panel. Narrower: hidden (the row menu still has the actions).
+    pub details: bool,
+}
+
+impl PackagesLayout {
+    pub fn for_width(width: f32) -> PackagesLayout {
+        PackagesLayout { side_categories: width >= 880.0, details: width >= 700.0 }
+    }
+}
+
 /// The column the table is sorted by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortKey {
@@ -425,6 +455,21 @@ impl Model {
             _ => Some((key, true)),
         };
         self.refresh();
+    }
+
+    /// What to tell the user when `rows` is empty.
+    pub fn empty_reason(&self) -> Empty {
+        if self.category == CART && self.cart.is_empty() {
+            Empty::MyList
+        } else if self.category == SEARCH && self.search.trim().is_empty() {
+            Empty::HomebrewSearch
+        } else if !self.search.trim().is_empty() {
+            Empty::NoMatch
+        } else if self.filter != StatusFilter::All {
+            Empty::Filtered
+        } else {
+            Empty::Category
+        }
     }
 
     pub fn set_filter(&mut self, filter: StatusFilter) {
