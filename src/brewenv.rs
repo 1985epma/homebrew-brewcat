@@ -95,12 +95,18 @@ pub fn install_with_retry<E>(
     }
     on_retry();
     let flags = flags(args);
-    let mut worst = i32::MIN;
+    let mut worst = 0;
     for name in names {
         let one: Vec<String> = std::iter::once("install").chain(flags.iter().copied()).chain([name]).map(String::from).collect();
-        worst = worst.max(run(&one)?);
+        worst = worse_code(worst, run(&one)?);
     }
     Ok(worst)
+}
+
+/// The more serious of two exit codes: any failure beats success, and among failures the first one is kept. A plain
+/// `max` would let a package killed by a signal (`-9`) vanish behind a success (`0`).
+fn worse_code(current: i32, new: i32) -> i32 {
+    if current != 0 { current } else { new }
 }
 
 #[cfg(test)]
@@ -202,6 +208,26 @@ mod tests {
         assert_eq!(res, Ok(3));
         assert_eq!(calls, vec![v(&["install", "a", "b", "c"]), v(&["install", "a"]), v(&["install", "b"]), v(&["install", "c"])]);
         assert_eq!(retried, 1); // announced once, before the per-package pass
+    }
+
+    #[test]
+    fn a_package_killed_by_a_signal_is_still_a_failure() {
+        // -9 (SIGKILL, e.g. out of memory) next to successes must not be reported as success
+        for codes in [[0, -9, 0], [-9, 0, 0], [0, 0, -9], [0, -9, 1]] {
+            let mut i = 0;
+            let res = install_with_retry::<Infallible>(
+                |a| {
+                    if a.len() > 2 {
+                        return Ok(1);
+                    }
+                    i += 1;
+                    Ok(codes[i - 1])
+                },
+                &v(&["install", "a", "b", "c"]),
+                || {},
+            );
+            assert_ne!(res, Ok(0), "{codes:?}");
+        }
     }
 
     #[test]

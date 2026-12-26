@@ -21,11 +21,12 @@ const ICNS: &[u8] = include_bytes!("../assets/brewcat.icns");
 #[cfg(not(target_os = "macos"))]
 const ICNS: &[u8] = &[];
 
-/// What Finder and Launchpad run on double-click. `@BIN@` is replaced by the stable path of brewcat.
+/// What Finder and Launchpad run on double-click. `@BIN@` is replaced by the stable path of brewcat, already
+/// shell-quoted (see [`build_bundle`]): the path is code to bash, so it must never be pasted in raw.
 pub const LAUNCHER_SCRIPT: &str = r#"#!/bin/bash
 # Starts the installed brewcat (see `brewcat --install-app`). Finder gives apps a minimal PATH, so the usual
 # Homebrew locations are tried explicitly.
-for BIN in "@BIN@" /opt/homebrew/bin/brewcat /usr/local/bin/brewcat; do
+for BIN in @BIN@ /opt/homebrew/bin/brewcat /usr/local/bin/brewcat; do
   [ -x "$BIN" ] && exec "$BIN" "$@"
 done
 /usr/bin/osascript -e 'display dialog "brewcat is not installed any more.\n\nInstall it again with:\n  brew install 1985epma/brewcat/brewcat" buttons {"OK"} default button "OK" with icon caution with title "brewcat"'
@@ -96,13 +97,17 @@ pub fn build_bundle(home: &Path, target: &Path, version: &str, icns: &[u8]) -> i
     if launcher.exists() && fs::read_to_string(&marker).ok().as_deref() == Some(want.as_str()) {
         return Ok(base);
     }
+    // The path ends up as a word in a bash script: quote it so a quote, `$`, backtick or space in it stays text.
+    let quoted = shlex::try_quote(&target.to_string_lossy())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "the path of brewcat cannot be used in a launcher script"))?
+        .into_owned();
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&macos)?;
     fs::create_dir_all(base.join("Contents/Resources"))?;
     if !icns.is_empty() {
         fs::write(base.join("Contents/Resources/brewcat.icns"), icns)?;
     }
-    fs::write(&launcher, LAUNCHER_SCRIPT.replace("@BIN@", &target.to_string_lossy()))?;
+    fs::write(&launcher, LAUNCHER_SCRIPT.replace("@BIN@", &quoted))?;
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))?;
     fs::write(base.join("Contents/Info.plist"), info_plist(version))?;
     fs::write(&marker, want)?;
@@ -220,6 +225,31 @@ mod tests {
         let status = Command::new(&launcher).arg("--flag").env("PATH", "/usr/bin:/bin").status().unwrap();
         assert!(status.success());
         assert_eq!(fs::read_to_string(out).unwrap().trim(), "started --flag");
+    }
+
+    #[test]
+    fn a_path_with_shell_characters_is_text_not_code() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("we\"ird $HOME `touch pwned` it's dir");
+        fs::create_dir_all(&dir).unwrap();
+        let out = home.path().join("out");
+        let bin = dir.join("brew cat");
+        exe(&bin, &format!("echo \"started $*\" > \"{}\"\n", out.display()));
+        let base = build_bundle(home.path(), &bin, VERSION, b"").unwrap();
+        let launcher = base.join("Contents/MacOS/brewcat");
+        let status = Command::new(&launcher).arg("x").current_dir(home.path()).env("PATH", "/usr/bin:/bin").status().unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read_to_string(&out).unwrap().trim(), "started x");
+        assert!(!home.path().join("pwned").exists(), "the path was executed as code");
+        assert_eq!(bundle_state(home.path()), None);
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_quoted_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let err = build_bundle(home.path(), Path::new("/x/a\0b"), VERSION, b"").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!home.path().join("Applications/brewcat.app").exists());
     }
 
     #[test]

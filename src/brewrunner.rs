@@ -4,6 +4,7 @@ use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -83,8 +84,14 @@ struct State {
 /// until [`reset`](BrewRunner::reset).
 pub struct BrewRunner {
     grace: Duration,
+    /// How long `run` keeps collecting output after the command itself has exited. A descendant that inherited the
+    /// output pipe (a daemon a cask started) can keep it open for ever; its output after this time is dropped.
+    drain: Duration,
     state: Mutex<State>,
 }
+
+/// How often `run` looks whether the command has exited while it waits for output.
+const POLL: Duration = Duration::from_millis(20);
 
 impl Default for BrewRunner {
     fn default() -> Self {
@@ -100,7 +107,13 @@ fn signal_group(pid: i32, sig: i32) {
 
 impl BrewRunner {
     pub fn new(grace: Duration) -> BrewRunner {
-        BrewRunner { grace, state: Mutex::new(State::default()) }
+        BrewRunner { grace, drain: Duration::from_secs(2), state: Mutex::new(State::default()) }
+    }
+
+    /// Change how long `run` waits for the last output once the command has exited (default 2 s).
+    pub fn with_drain(mut self, drain: Duration) -> BrewRunner {
+        self.drain = drain;
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -141,21 +154,53 @@ impl BrewRunner {
                 }
             }
         };
+        // The output is read on its own thread, so a descendant that keeps the pipe open after brew exited can never
+        // keep `run` waiting: `on_line` is not `Send`, so the chunks come back over a channel to this thread.
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.send(chunk[..n].to_vec()).is_err() {
+                            break; // run() stopped listening
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        });
         let mut splitter = LineSplitter::default();
-        let mut chunk = [0u8; 8192];
-        loop {
-            match reader.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => splitter.push(&chunk[..n]).iter().for_each(|l| on_line(Tag::Out, l)),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+        let mut feed = |bytes: Vec<u8>, on_line: &mut dyn FnMut(Tag, &str)| {
+            splitter.push(&bytes).iter().for_each(|l| on_line(Tag::Out, l));
+        };
+        let status = loop {
+            match rx.recv_timeout(POLL) {
+                Ok(bytes) => feed(bytes, on_line),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break child.wait(), // end of output: brew is done or about to be
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => {}
+                Err(e) => break Err(e),
+            }
+        };
+        exited.store(true, Ordering::SeqCst);
+        // Collect what is still in the pipe, but only for a moment: output of a leftover descendant is not waited for.
+        let deadline = Instant::now() + self.drain;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(left) {
+                Ok(bytes) => feed(bytes, on_line),
                 Err(_) => break,
             }
         }
         if let Some(rest) = splitter.finish() {
             on_line(Tag::Out, &rest);
         }
-        let code = child.wait().map(exit_code).unwrap_or(1);
-        exited.store(true, Ordering::SeqCst);
+        let code = status.map(exit_code).unwrap_or(1);
         self.lock().running = None;
         on_line(Tag::Info, &format!("→ exit code {code}\n"));
         code
@@ -287,6 +332,18 @@ mod tests {
         let (code, got) = collect(&BrewRunner::default(), &sh("echo $BREWCAT_T; echo oops >&2"), &env);
         assert_eq!(code, 0);
         assert_eq!(outs(&got), ["yes\n", "oops\n"]);
+    }
+
+    #[test]
+    fn a_leftover_process_holding_the_output_does_not_keep_run_waiting() {
+        let runner = BrewRunner::default().with_drain(Duration::from_millis(300));
+        let started = Instant::now();
+        // the background sleep inherits the output pipe and outlives the shell (it ends by itself after 6 s)
+        let (code, got) = collect(&runner, &sh("sleep 6 & echo hi"), &[]);
+        assert!(started.elapsed() < Duration::from_secs(4), "run waited for the leftover process: {:?}", started.elapsed());
+        assert_eq!((code, outs(&got)), (0, vec!["hi\n"]));
+        assert_eq!(got.last().unwrap(), &(Tag::Info, "→ exit code 0\n".to_string()));
+        assert!(!runner.running());
     }
 
     #[test]

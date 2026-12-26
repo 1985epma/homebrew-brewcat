@@ -188,19 +188,49 @@ impl Installed {
     }
 }
 
-/// What brew says is installed, or None when brew is missing.
-fn installed() -> Option<Installed> {
-    let brew = brewenv::find_brew()?;
-    let list = |kind: &str| {
+/// Why the installed list is not available.
+#[derive(Debug, PartialEq, Eq)]
+enum ListError {
+    /// Homebrew is not installed.
+    NoBrew,
+    /// brew is there but `brew list` failed or timed out: the list is unknown, not empty.
+    Unreadable,
+}
+
+impl ListError {
+    fn message(&self) -> &'static str {
+        match self {
+            ListError::NoBrew => "brew not found, cannot tell what is installed",
+            ListError::Unreadable => "could not read the installed list from brew (brew list failed or timed out)",
+        }
+    }
+}
+
+/// What brew says is installed. A failed `brew list` is an error, never an empty list.
+fn installed() -> Result<Installed, ListError> {
+    let brew = brewenv::find_brew().ok_or(ListError::NoBrew)?;
+    let list = |kind: &str| -> Option<HashSet<String>> {
         let argv = brewenv::brew_command(&brew, &["list", &format!("--{kind}"), "-1"]);
-        sys::run_capture(&argv, &[], Duration::from_secs(60))
-            .map(|c| c.stdout)
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(String::from)
-            .collect()
+        let out = sys::run_capture(&argv, &[], Duration::from_secs(60)).ok().filter(|c| c.code == 0)?;
+        Some(out.stdout.split_whitespace().map(String::from).collect())
     };
-    Some(Installed { formula: list("formula"), cask: list("cask") })
+    match (list("formula"), list("cask")) {
+        (Some(formula), Some(cask)) => Ok(Installed { formula, cask }),
+        _ => Err(ListError::Unreadable),
+    }
+}
+
+/// [`installed`] for output that only decorates rows: without brew there is simply no mark; when brew is there
+/// but cannot answer, say so on stderr and show no marks (never wrong ones).
+fn installed_for_marks() -> Option<Installed> {
+    match installed() {
+        Ok(inst) => Some(inst),
+        Err(ListError::NoBrew) => None,
+        Err(e) => {
+            eprintln!("brewcat: warning: {}; showing no installed marks", e.message());
+            None
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -269,23 +299,26 @@ fn select(
     category: Option<&str>,
     installed_only: bool,
     not_installed_only: bool,
-) -> (Vec<&'static Item>, Option<Installed>) {
+) -> Result<(Vec<&'static Item>, Option<Installed>), &'static str> {
     let profile = f.profile.as_deref().and_then(catalog::profile_for_slug);
     let items = catalog().find_items(query, profile, Some(&f.platform), category);
-    let inst = installed();
     if installed_only || not_installed_only {
-        let Some(inst_ref) = inst.as_ref() else {
-            eprintln!("brewcat: brew not found, cannot tell what is installed");
-            return (Vec::new(), inst);
-        };
-        let items = items.into_iter().filter(|i| inst_ref.has(i) == installed_only).collect();
-        return (items, inst);
+        // A filter on "installed" must never be answered from a guess.
+        let inst = installed().map_err(|e| e.message())?;
+        let items = items.into_iter().filter(|i| inst.has(i) == installed_only).collect();
+        return Ok((items, Some(inst)));
     }
-    (items, inst)
+    Ok((items, installed_for_marks()))
 }
 
 fn cmd_search(ns: &SearchArgs) -> i32 {
-    let (items, inst) = select(&ns.filters, &ns.query.join(" "), ns.category.as_deref(), ns.installed, ns.not_installed);
+    let (items, inst) = match select(&ns.filters, &ns.query.join(" "), ns.category.as_deref(), ns.installed, ns.not_installed) {
+        Ok(found) => found,
+        Err(msg) => {
+            eprintln!("brewcat: {msg}");
+            return 1;
+        }
+    };
     if items.is_empty() {
         eprintln!("brewcat: nothing found. Try `brewcat list`, or `brew search` for all of Homebrew.");
         return 1;
@@ -295,7 +328,13 @@ fn cmd_search(ns: &SearchArgs) -> i32 {
 }
 
 fn cmd_list(ns: &ListArgs) -> i32 {
-    let (items, inst) = select(&ns.filters, "", ns.category.as_deref(), ns.installed, ns.not_installed);
+    let (items, inst) = match select(&ns.filters, "", ns.category.as_deref(), ns.installed, ns.not_installed) {
+        Ok(found) => found,
+        Err(msg) => {
+            eprintln!("brewcat: {msg}");
+            return 1;
+        }
+    };
     if items.is_empty() {
         eprintln!("brewcat: nothing matches those filters.");
         return 1;
@@ -321,7 +360,7 @@ fn cmd_kits(ns: &KitsArgs) -> i32 {
             return 1;
         };
         let items = cat.kit_items(kit, &ns.filters.platform);
-        print_items(&items, installed().as_ref(), ns.filters.json);
+        print_items(&items, installed_for_marks().as_ref(), ns.filters.json);
         return 0;
     }
     let profile = ns.filters.profile.as_deref().and_then(catalog::profile_for_slug);

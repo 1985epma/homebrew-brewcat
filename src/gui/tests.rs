@@ -567,6 +567,7 @@ fn installing_skills_asks_then_asks_again_before_replacing() {
         spec: "anthropics/skills".into(),
         tmp: None,
         commit: "abcdef0123456".into(),
+        remote: true,
         skills: vec![found(&a), found(&b)],
     })));
     assert!(app.log_text.contains("Found 2 skill(s)."));
@@ -606,6 +607,7 @@ fn skills_replace_an_existing_folder_when_agreed() {
             spec: "x/y".into(),
             tmp: None,
             commit: String::new(),
+            remote: false,
             skills: vec![FoundSkill { folder: a, name: "alpha".into(), desc: String::new() }],
         },
         &app.home.clone(),
@@ -639,6 +641,7 @@ fn skills_need_a_target() {
             spec: "x/y".into(),
             tmp: None,
             commit: String::new(),
+            remote: false,
             skills: vec![FoundSkill { folder: a, name: "alpha".into(), desc: String::new() }],
         },
         &app.home.clone(),
@@ -731,6 +734,7 @@ fn every_tab_window_and_dialog_renders() {
             spec: "x".into(),
             tmp: None,
             commit: String::new(),
+            remote: false,
             skills: vec![FoundSkill { folder: a, name: "alpha".into(), desc: "d".into() }],
         },
         &app.home.clone(),
