@@ -19,7 +19,12 @@ command -v brew >/dev/null || echo "Note: Homebrew not found. Install it from ht
 # Install a released tag instead of the moving `main` branch. Pin one with: BREWCAT_REF=v0.2.0
 if [ -z "${BREWCAT_REF:-}" ]; then
   TAGS=$(git ls-remote --tags --refs "$REPO" 'v*') || { echo "Cannot reach GitHub ($REPO). Check your connection and try again."; exit 1; }
-  BREWCAT_REF=$(printf '%s\n' "$TAGS" | awk -F/ '{print $NF}' | sort -V | tail -1)
+  # Stable releases only (vX.Y.Z...): pre-releases such as v0.3.0-rc1 are skipped. A grep with no match must not abort.
+  BREWCAT_REF=$(printf '%s\n' "$TAGS" | awk -F/ '{print $NF}' | { grep -E '^v[0-9]+(\.[0-9]+)*$' || true; } | sort -V | tail -1)
+  if [ -z "$BREWCAT_REF" ]; then
+    echo "No stable release tag (vX.Y.Z) found in $REPO. Pin one explicitly with BREWCAT_REF=<tag or branch>."
+    exit 1
+  fi
 fi
 REF="${BREWCAT_REF:-main}"
 if [ -d "$DEST/.git" ]; then
@@ -47,7 +52,7 @@ if [ "$(uname)" = "Linux" ]; then
 Type=Application
 Name=brewcat
 Comment=Catalog of Homebrew packages, skills and MCP servers
-Exec=$BIN/brewcat
+Exec="$BIN/brewcat"
 Icon=$DEST/assets/brewcat.png
 Terminal=false
 Categories=Development;Utility;

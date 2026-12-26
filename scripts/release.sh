@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Publish a new brewcat version end to end: bump, commit, tag, GitHub release (.dmg), formula and cask sha256.
+# Publish a new brewcat version end to end: bump, commit, tag, GitHub release (.dmg), then formula and cask.
 #
 #   scripts/release.sh 0.2.1                 # dry run: checks everything, prints the plan, changes nothing
 #   scripts/release.sh 0.2.1 --yes           # really publish
@@ -8,12 +8,14 @@
 # Rules it enforces: the version is X.Y.Z (Cargo needs semver) and newer than the latest v* tag, the tag must not
 # exist yet (tags are never moved), the working tree must be clean and in sync with origin/main, and every sha256
 # is verified against what GitHub really serves (curl -f, so a 404 page can never be hashed by mistake).
+# The formula and the cask are not touched until the release and both sha256 exist: they change together in the
+# LAST commit, so the tap on main never points to a version whose checksum is not known yet.
 set -Eeuo pipefail
 cd "$(dirname "$0")/.."
 
 REPO="1985epma/homebrew-brewcat"
 die() { echo "release: $*" >&2; exit 1; }
-usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 VERSION="" YES=0 NOTES="" LOCAL=0
 while (( $# )); do
@@ -56,17 +58,17 @@ cargo check --locked --quiet || die "the project does not compile (cargo check -
 
 cat <<PLAN
 Release plan: ${LAST:-none} -> $VERSION  (tag $TAG; Cargo.toml says $CURRENT)
-  1. set the version in Cargo.toml and Cargo.lock, the formula url and the cask version
+  1. set the version in Cargo.toml and Cargo.lock (formula and cask stay untouched)
   2. verify 'brewcat --version', commit "Release $VERSION", push main, create and push tag $TAG
-  3. sha256 of the GitHub tarball -> Formula/brewcat.rb
+  3. sha256 of the GitHub tarball
   4. build dist/brewcat-$VERSION.dmg and create the GitHub release with it
-  5. sha256 of the published .dmg -> Casks/brewcat.rb, commit and push
+  5. sha256 of the published .dmg; then ONE commit updates formula (url, sha256) and cask (version, sha256) and pushes
   6. verify every sha256 again from what GitHub serves$( ((LOCAL)) && echo "; brew upgrade + brew test here")
 PLAN
 if (( ! YES )); then echo; echo "Dry run only. Re-run with --yes to publish."; exit 0; fi
 
 step() { echo; echo "==> $*"; }
-trap 'echo; echo "release: FAILED at the step above. The tag may already be public: do NOT move it; fix forward with a new version." >&2' ERR
+trap 'echo; echo "release: FAILED at the step above. The tag may already be public: do NOT move it; fix forward with a new version. Formula and cask on main are only changed by the last commit, so main stays consistent until then." >&2' ERR
 
 fetch_sha() { # sha256 of a URL, retrying while GitHub finishes publishing it; fails on HTTP errors
   local url=$1 sha
@@ -80,26 +82,30 @@ fetch_sha() { # sha256 of a URL, retrying while GitHub finishes publishing it; f
 step "1/6 bump version"
 perl -0pi -e "s/^version = \".*\"\$/version = \"$VERSION\"/m" Cargo.toml  # first match only: the [package] version
 cargo update --workspace --offline --quiet  # Cargo.lock: only the brewcat entry changes
-perl -pi -e "s{/archive/refs/tags/v[0-9.]+\.tar\.gz}{/archive/refs/tags/$TAG.tar.gz}" Formula/brewcat.rb
-perl -pi -e "s/^  version \".*\"/  version \"$VERSION\"/" Casks/brewcat.rb
 
 step "2/6 verify, commit, push, tag"
 OUT=$(cargo run -q --release --locked -- --version)  # the same build users get: with the window
 [[ ${OUT%%$'\n'*} == "brewcat $VERSION" ]] || die "app reports a different version: ${OUT%%$'\n'*}"
-git add Cargo.toml Cargo.lock Formula/brewcat.rb Casks/brewcat.rb
+git add Cargo.toml Cargo.lock
 git commit -q -m "Release $VERSION"
 git push -q origin main
 git tag "$TAG"
 git push -q origin "$TAG"
 
-step "3/6 formula sha256"
+step "3/6 tarball sha256"
 TAR_URL="https://github.com/$REPO/archive/refs/tags/$TAG.tar.gz"
 TAR_SHA=$(fetch_sha "$TAR_URL") || die "could not download $TAR_URL"
-perl -pi -e "s/sha256 \"[0-9a-f]+\"/sha256 \"$TAR_SHA\"/" Formula/brewcat.rb
 echo "$TAR_SHA"
 
 step "4/6 build .dmg and create the GitHub release"
-./scripts/build-dmg.sh "$VERSION" 2>&1 | grep -v deprecated || true
+BUILD_LOG=$(mktemp)
+if ! ./scripts/build-dmg.sh "$VERSION" >"$BUILD_LOG" 2>&1; then
+  grep -v deprecated "$BUILD_LOG" || true
+  rm -f "$BUILD_LOG"
+  die "build-dmg.sh failed"
+fi
+grep -v deprecated "$BUILD_LOG" || true  # show the build output without the noisy deprecation lines
+rm -f "$BUILD_LOG"
 [[ -f dist/brewcat-$VERSION.dmg ]] || die "dmg was not built"
 if [[ -n $NOTES ]]; then
   gh release create "$TAG" "dist/brewcat-$VERSION.dmg" --title "$TAG" --notes "$NOTES"
@@ -107,13 +113,15 @@ else
   gh release create "$TAG" "dist/brewcat-$VERSION.dmg" --title "$TAG" --generate-notes
 fi
 
-step "5/6 cask sha256"
+step "5/6 .dmg sha256, then formula and cask in one commit"
 DMG_URL="https://github.com/$REPO/releases/download/$TAG/brewcat-$VERSION.dmg"
 DMG_SHA=$(fetch_sha "$DMG_URL") || die "could not download $DMG_URL"
 [[ $DMG_SHA == "$(shasum -a 256 "dist/brewcat-$VERSION.dmg" | cut -d' ' -f1)" ]] || die "published .dmg differs from the local one"
-perl -pi -e "s/sha256 \"[0-9a-f]+\"/sha256 \"$DMG_SHA\"/" Casks/brewcat.rb
+perl -pi -e "s{/archive/refs/tags/v[0-9.]+\.tar\.gz}{/archive/refs/tags/$TAG.tar.gz}; s/sha256 \"[0-9a-f]+\"/sha256 \"$TAR_SHA\"/" Formula/brewcat.rb
+perl -pi -e "s/^  version \".*\"/  version \"$VERSION\"/; s/sha256 \"[0-9a-f]+\"/sha256 \"$DMG_SHA\"/" Casks/brewcat.rb
+ruby -c Formula/brewcat.rb >/dev/null && ruby -c Casks/brewcat.rb >/dev/null  # never push a formula or cask that does not parse
 git add Formula/brewcat.rb Casks/brewcat.rb
-git commit -q -m "Set brewcat $VERSION sha256 (formula and cask)"
+git commit -q -m "Release $VERSION: formula and cask (url, version, sha256)"
 git push -q origin main
 
 step "6/6 verify what GitHub serves"
