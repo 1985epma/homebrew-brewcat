@@ -163,6 +163,23 @@ fn installed_filters_need_brew() {
 }
 
 #[test]
+fn a_failing_brew_list_is_an_error_not_an_empty_list() {
+    let sb = Sandbox::new();
+    sb.fake_brew(r#"case "$1" in list) echo 'Error: boom' >&2; exit 1 ;; esac"#);
+    for flag in ["--installed", "--not-installed"] {
+        let r = sb.run(&["list", flag, "--platform", "mac"]);
+        assert_eq!(r.code, Some(1), "{flag}");
+        assert!(r.err.contains("could not read the installed list"), "{flag}: {}", r.err);
+        assert!(r.out.is_empty(), "{flag}: no list may be printed from a guess");
+    }
+    // plain listing still works, warns, and shows no marks
+    let r = sb.run(&["search", "git", "--platform", "mac", "--json"]);
+    assert_eq!(r.code, Some(0));
+    assert!(r.err.contains("could not read the installed list"), "{}", r.err);
+    assert!(json(&r.out).as_array().unwrap().iter().all(|i| i.get("installed").is_none()));
+}
+
+#[test]
 fn kits_listing_and_show() {
     let sb = Sandbox::new();
     let r = sb.run_without_brew(&["kits", "-p", "sre", "--json"]);

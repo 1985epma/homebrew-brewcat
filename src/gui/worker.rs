@@ -88,6 +88,10 @@ pub fn read_installed(brew: &str) -> Installed {
 pub fn remote_search(brew: &str, q: &str) -> Vec<(Kind, String)> {
     let words: Vec<String> = q.to_lowercase().split_whitespace().map(String::from).collect();
     let Some(first) = words.first() else { return Vec::new() };
+    // `brew search` reads a leading `-` as an option and `/…/` as a regular expression: neither is a package name.
+    if first.starts_with('-') || first.starts_with('/') {
+        return Vec::new();
+    }
     let mut found = Vec::new();
     for (kind, flag) in [(Kind::Formula, "--formulae"), (Kind::Cask, "--casks")] {
         let Some(out) = brew_output(brew, &["search", flag, first], 30) else { continue };
@@ -203,6 +207,9 @@ pub struct ScanOk {
     /// The temporary clone the skills live in (to delete when it is not needed any more).
     pub tmp: Option<PathBuf>,
     pub commit: String,
+    /// True when the source was resolved as a GitHub (git) clone. A local folder that merely looks like `owner/repo`
+    /// is not remote, so it is never treated as a trusted source.
+    pub remote: bool,
     pub skills: Vec<FoundSkill>,
 }
 
@@ -224,13 +231,13 @@ pub fn scan_source(spec: &str) -> Result<ScanOk, String> {
         None => PathBuf::from(spec),
     };
     if local.is_dir() {
-        return Ok(ScanOk { spec: spec.to_string(), tmp: None, commit: String::new(), skills: scan_in(&local)? });
+        return Ok(ScanOk { spec: spec.to_string(), tmp: None, commit: String::new(), remote: false, skills: scan_in(&local)? });
     }
     let (url, branch, sub) = core::parse_repo(spec).map_err(|e| e.to_string())?;
     let tmp = tempdir_for_clone().map_err(|e| e.to_string())?;
     let result = clone_and_scan(&url, branch.as_deref(), &sub, &tmp);
     match result {
-        Ok((commit, skills)) => Ok(ScanOk { spec: spec.to_string(), tmp: Some(tmp), commit, skills }),
+        Ok((commit, skills)) => Ok(ScanOk { spec: spec.to_string(), tmp: Some(tmp), commit, remote: true, skills }),
         Err(e) => {
             let _ = std::fs::remove_dir_all(&tmp);
             Err(e)
@@ -324,6 +331,17 @@ mod tests {
     }
 
     #[test]
+    fn remote_search_ignores_options_and_regex_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let brew = fake_brew(dir.path(), "search) printf 'foo-tool\\n' ;;");
+        for q in ["--debug", "-v foo", "/foo/", "/foo"] {
+            assert!(remote_search(&brew, q).is_empty(), "{q}");
+        }
+        assert!(!dir.path().join("calls.log").exists(), "brew must not be run for such queries");
+        assert_eq!(remote_search(&brew, "foo-tool").len(), 2);
+    }
+
+    #[test]
     fn descriptions_come_from_brew_desc() {
         let dir = tempfile::tempdir().unwrap();
         let brew = fake_brew(dir.path(), "desc) printf 'foo: A fine: tool\\n' ;;");
@@ -394,7 +412,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("a")).unwrap();
         std::fs::write(dir.path().join("a/SKILL.md"), "---\nname: Alpha\ndescription: first\n---\n").unwrap();
         let ok = scan_source(&dir.path().to_string_lossy()).unwrap();
-        assert!(ok.tmp.is_none() && ok.commit.is_empty());
+        assert!(ok.tmp.is_none() && ok.commit.is_empty() && !ok.remote);
         assert_eq!(ok.skills.len(), 1);
         assert_eq!((ok.skills[0].name.as_str(), ok.skills[0].desc.as_str()), ("Alpha", "first"));
     }

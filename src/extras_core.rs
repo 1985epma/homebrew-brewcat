@@ -2,11 +2,11 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -145,25 +145,56 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Write `data` as pretty JSON. The old file is kept as `<name>.bak`, the new one replaces it atomically and keeps
-/// the old file's permissions (a config with secrets in it stays private).
+/// What identifies one version of a file: its modification time and size (`None` when it does not exist).
+type Stamp = Option<(SystemTime, u64)>;
+
+fn stamp(path: &Path) -> Stamp {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// Write `data` as pretty JSON. The first old file is kept as `<name>.bak` (an existing backup is never
+/// overwritten, so the original survives repeated edits), the new one replaces it atomically and keeps the old
+/// file's permissions: it is created with that mode from the start, so a config with secrets in it is never
+/// readable by others, not even for an instant (a new file is created 0600). When `path` is a symlink the file it
+/// points to is written and the link stays.
 pub fn write_json(path: &Path, data: &Map<String, Value>) -> Result<()> {
+    write_json_guarded(path, data, None).map(|_| ())
+}
+
+/// [`write_json`] that gives up when the file changed since `guard` was taken: nothing is replaced and the result
+/// is `Ok(false)` (somebody else saved it in between, and their changes must not be lost).
+fn write_json_guarded(path: &Path, data: &Map<String, Value>, guard: Option<Stamp>) -> Result<bool> {
+    let resolved =
+        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) { resolve_lenient(path) } else { path.to_path_buf() };
+    let path = resolved.as_path();
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
     let existing = fs::metadata(path).ok();
-    if existing.is_some() {
-        fs::copy(path, sibling(path, ".bak"))?;
+    let backup = sibling(path, ".bak");
+    if existing.is_some() && fs::symlink_metadata(&backup).is_err() {
+        fs::copy(path, &backup)?;
     }
-    let tmp = sibling(path, ".tmp");
     let mut text = serde_json::to_string_pretty(data)?;
     text.push('\n');
-    fs::write(&tmp, text)?;
-    if let Some(meta) = existing {
-        fs::set_permissions(&tmp, meta.permissions())?;
+    let mode = existing.as_ref().map_or(0o600, |m| m.permissions().mode() & 0o777);
+    let tmp = sibling(path, ".tmp");
+    let _ = fs::remove_file(&tmp); // a leftover could have wider permissions; create_new below needs it gone
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
+    let written = file.write_all(text.as_bytes()).and_then(|()| file.flush());
+    drop(file);
+    let finished = written.and_then(|()| fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))); // the umask may have narrowed it
+    if let Err(e) = finished {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    if guard.is_some_and(|expected| stamp(path) != expected) {
+        let _ = fs::remove_file(&tmp);
+        return Ok(false);
     }
     fs::rename(&tmp, path)?;
-    Ok(())
+    Ok(true)
 }
 
 // ───────────────────────── skills ─────────────────────────
@@ -192,7 +223,8 @@ pub fn parse_skill(folder: &Path) -> Result<(String, String)> {
     Ok((name, meta.remove("description").unwrap_or_default()))
 }
 
-/// Folders under `root` (at most `depth` levels down) that hold a `SKILL.md`. Symlinked folders are not followed.
+/// Folders under `root` (at most `depth` levels down) that hold a `SKILL.md`. Symlinked folders are not followed and
+/// unreadable subfolders are skipped (an unreadable `root` is an error).
 pub fn scan_skills(root: &Path, depth: usize) -> io::Result<Vec<PathBuf>> {
     fn walk(dir: &Path, level: usize, depth: usize, found: &mut Vec<PathBuf>) -> io::Result<()> {
         if dir.join("SKILL.md").is_file() {
@@ -202,7 +234,20 @@ pub fn scan_skills(root: &Path, depth: usize) -> io::Result<Vec<PathBuf>> {
         if level >= depth {
             return Ok(());
         }
-        let mut children: Vec<PathBuf> = fs::read_dir(dir)?.map(|e| e.map(|e| e.path())).collect::<io::Result<_>>()?;
+        // Only the folder the scan starts in must be readable; an unreadable subfolder is skipped.
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(_) if level > 0 => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let mut children: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(entry) => children.push(entry.path()),
+                Err(e) if level == 0 => return Err(e),
+                Err(_) => {}
+            }
+        }
         children.sort();
         for child in children {
             let skip = child.file_name().is_some_and(|n| SKIP_DIRS.iter().any(|s| n == *s));
@@ -219,6 +264,9 @@ pub fn scan_skills(root: &Path, depth: usize) -> io::Result<Vec<PathBuf>> {
 }
 
 /// `owner/repo`, a GitHub URL or a `/tree/<branch>/<sub>` URL -> (clone url, branch, sub path).
+///
+/// A branch name with a slash cannot be told apart from `<branch>/<sub path>` in a `/tree/` URL, so the branch is
+/// always the first path segment: `.../tree/feature/x` means branch `feature`, sub path `x`.
 ///
 /// Fails for anything that is not a plain GitHub shorthand or an https/ssh git URL, so user-typed text can
 /// never be interpreted by git as an option or an exotic transport (`ext::`, `file:`).
@@ -351,18 +399,61 @@ fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
     fs::set_permissions(dst, fs::metadata(src)?.permissions())
 }
 
+/// The name a skill folder is installed under: its own folder name, also when it was given as `.`, `./` or `..`
+/// (the name of the real folder is used then). None when it has no name at all (the file system root).
+pub fn skill_dir_name(folder: &Path) -> Option<String> {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty());
+    name(folder).or_else(|| fs::canonicalize(folder).ok().and_then(|real| name(&real)))
+}
+
+fn staging_name(dest: &Path, tag: &str) -> PathBuf {
+    sibling(dest, &format!(".brewcat-{tag}-{}", std::process::id()))
+}
+
 /// Copy the skill in `folder` to `dest` (replacing what is there, leaving out `.git`) and record where it came
 /// from in `.brewcat-source.json`.
+///
+/// The copy is made next to `dest` first and swapped in with `rename`, so a failure half way (full disk, an
+/// unreadable file) leaves the skill that was installed before exactly as it was. `dest` must be named after the
+/// skill folder: a destination that is the skills root itself is refused.
 pub fn install_skill(folder: &Path, dest: &Path, source: &str, commit: &str) -> Result<()> {
-    if fs::symlink_metadata(dest).is_ok() {
-        fs::remove_dir_all(dest)?;
+    let Some(name) = skill_dir_name(folder) else { return err("this skill folder has no name to install under") };
+    if dest.file_name().map(|n| n.to_string_lossy()) != Some(name.as_str().into()) || dest.as_os_str().to_string_lossy().ends_with('/') {
+        return err(format!("refusing to install into {}: the destination is not a folder called '{name}'", dest.display()));
     }
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
+    let parent = dest.parent().ok_or_else(|| Error("the destination has no parent folder".into()))?;
+    fs::create_dir_all(parent)?;
+    let (staging, old) = (staging_name(dest, "new"), staging_name(dest, "old"));
+    for leftover in [&staging, &old] {
+        if fs::symlink_metadata(leftover).is_ok() {
+            fs::remove_dir_all(leftover)?;
+        }
     }
-    copy_tree(folder, dest)?;
-    let note = json!({"source": source, "commit": commit, "installed_by": "brewcat"});
-    fs::write(dest.join(".brewcat-source.json"), serde_json::to_string_pretty(&note)?)?;
+    let built = (|| -> Result<()> {
+        copy_tree(folder, &staging)?;
+        let note = json!({"source": source, "commit": commit, "installed_by": "brewcat"});
+        fs::write(staging.join(".brewcat-source.json"), serde_json::to_string_pretty(&note)?)?;
+        Ok(())
+    })();
+    if let Err(e) = built {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+    let had_old = fs::symlink_metadata(dest).is_ok();
+    if had_old && let Err(e) = fs::rename(dest, &old) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e.into());
+    }
+    if let Err(e) = fs::rename(&staging, dest) {
+        if had_old {
+            let _ = fs::rename(&old, dest); // put the previous version back
+        }
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e.into());
+    }
+    if had_old {
+        let _ = fs::remove_dir_all(&old);
+    }
     Ok(())
 }
 
@@ -386,13 +477,38 @@ pub fn is_preset(name: &str, command: &str, args: &[String]) -> bool {
     MCP_PRESETS.iter().any(|p| p.name == name && p.command == command && shlex::split(p.args).is_some_and(|a| a == args))
 }
 
-/// `A=1, B=2` -> `{"A": "1", "B": "2"}`; items without `=` are ignored.
+/// True when `piece` starts a new `KEY=value` entry (a key of letters, digits, `_`, `.` or `-`, then `=`).
+fn starts_entry(piece: &str) -> bool {
+    piece
+        .trim_start()
+        .split_once('=')
+        .is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)))
+}
+
+/// `A=1, B=2` (or one `KEY=value` per line) -> `{"A": "1", "B": "2"}`. Inside a line, a comma only ends a value
+/// when what follows looks like `KEY=`: `URL=http://h/?a=1,2` keeps its comma (so does a stray word after a
+/// comma, which becomes part of the previous value). Text before the first `KEY=` is ignored.
 pub fn parse_env(text: &str) -> Map<String, Value> {
-    let mut env = Map::new();
-    for part in text.split(',').map(str::trim) {
-        if let Some((k, v)) = part.split_once('=') {
-            env.insert(k.to_string(), Value::String(v.to_string()));
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let mut open = false; // the last entry may still continue in this line
+        for piece in line.split(',') {
+            if starts_entry(piece) {
+                let (k, v) = piece.trim_start().split_once('=').unwrap_or_default();
+                entries.push((k.to_string(), v.to_string()));
+                open = true;
+            } else if open
+                && !piece.trim().is_empty()
+                && let Some((_, v)) = entries.last_mut()
+            {
+                v.push(',');
+                v.push_str(piece);
+            }
         }
+    }
+    let mut env = Map::new();
+    for (k, v) in entries {
+        env.insert(k, Value::String(v.trim().to_string()));
     }
     env
 }
@@ -411,16 +527,23 @@ pub fn mcp_entry(target: &str, command: &str, args: &[String], env: &Map<String,
     Value::Object(entry)
 }
 
-/// Merge one server into the JSON config at `path` under `key` (a `.bak` copy of the old file is kept). A config
-/// that is not valid JSON is never overwritten.
+/// Merge one server into the JSON config at `path` under `key` (a `.bak` copy of the first old file is kept). A
+/// config that is not valid JSON is never overwritten. When the file changes while it is being edited (an AI tool
+/// saving its own settings), it is read and merged again once; if it changes again nothing is written.
 pub fn add_mcp_server(path: &Path, key: &str, name: &str, entry: Value) -> Result<()> {
-    let mut data = read_json(path)?;
-    let servers = data.entry(key).or_insert_with(|| Value::Object(Map::new()));
-    match servers.as_object_mut() {
-        Some(map) => map.insert(name.to_string(), entry),
-        None => return err(format!("\"{key}\" in {} is not a JSON object", path.display())),
-    };
-    write_json(path, &data)
+    for _ in 0..2 {
+        let before = stamp(path);
+        let mut data = read_json(path)?;
+        let servers = data.entry(key).or_insert_with(|| Value::Object(Map::new()));
+        match servers.as_object_mut() {
+            Some(map) => map.insert(name.to_string(), entry.clone()),
+            None => return err(format!("\"{key}\" in {} is not a JSON object", path.display())),
+        };
+        if write_json_guarded(path, &data, Some(before))? {
+            return Ok(());
+        }
+    }
+    err(format!("{} kept changing while brewcat edited it; nothing was written. Try again.", path.display()))
 }
 
 /// True when `name` is already configured under `key` in the config at `path`.
@@ -493,8 +616,17 @@ mod tests {
 
     #[test]
     fn parse_env_ignores_items_without_equals() {
-        assert_eq!(Value::Object(parse_env("A=1, B=x=y, junk, ")), json!({"A": "1", "B": "x=y"}));
+        assert_eq!(Value::Object(parse_env("junk, A=1, B=x=y, ")), json!({"A": "1", "B": "x=y"}));
         assert!(parse_env("").is_empty());
+        assert!(parse_env("just words, more words").is_empty());
+    }
+
+    #[test]
+    fn parse_env_keeps_commas_inside_values_and_reads_lines() {
+        assert_eq!(Value::Object(parse_env("URL=http://h/?a=1,2,3, TOKEN=abc")), json!({"URL": "http://h/?a=1,2,3", "TOKEN": "abc"}));
+        assert_eq!(Value::Object(parse_env("LIST=a,b,c")), json!({"LIST": "a,b,c"}));
+        assert_eq!(Value::Object(parse_env("A=1\nB=x, y\n\nC=3")), json!({"A": "1", "B": "x, y", "C": "3"}));
+        assert_eq!(Value::Object(parse_env("A=1,\nB=2")), json!({"A": "1", "B": "2"})); // a value never continues on the next line
     }
 
     #[test]
@@ -605,6 +737,15 @@ mod tests {
     }
 
     #[test]
+    fn parse_repo_branch_is_the_first_segment_after_tree() {
+        // documented limitation: a branch with a slash cannot be told apart from <branch>/<sub path>
+        assert_eq!(
+            parse_repo("https://github.com/o/r/tree/feature/x").unwrap(),
+            ("https://github.com/o/r.git".to_string(), Some("feature".to_string()), "x".to_string())
+        );
+    }
+
+    #[test]
     fn unsafe_links_detects_symlink_leaving_the_skill() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("SKILL.md"), "x").unwrap();
@@ -666,6 +807,61 @@ mod tests {
     }
 
     #[test]
+    fn scan_skills_skips_an_unreadable_subfolder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("a-locked/inner")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+        fs::write(root.join("b/SKILL.md"), "x").unwrap();
+        fs::set_permissions(root.join("a-locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        let found = scan_skills(root, 4);
+        fs::set_permissions(root.join("a-locked"), fs::Permissions::from_mode(0o755)).unwrap(); // so the folder can be deleted
+        assert_eq!(found.unwrap(), [root.join("b")]);
+        assert!(scan_skills(&root.join("missing"), 4).is_err()); // an unreadable root is still an error
+    }
+
+    #[test]
+    fn a_new_config_is_private_and_the_first_backup_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("c.json");
+        write_json(&f, &Map::new()).unwrap();
+        assert_eq!(fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!dir.path().join("c.json.bak").exists()); // nothing to back up yet
+        fs::write(&f, r#"{"first": 1}"#).unwrap();
+        add_mcp_server(&f, "mcpServers", "a", json!({"command": "x"})).unwrap();
+        add_mcp_server(&f, "mcpServers", "b", json!({"command": "y"})).unwrap();
+        assert_eq!(json_file(&dir.path().join("c.json.bak")), json!({"first": 1})); // still the original
+        assert!(!dir.path().join("c.json.tmp").exists());
+    }
+
+    #[test]
+    fn writing_through_a_symlink_keeps_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("dotfiles/claude.json");
+        fs::create_dir_all(real.parent().unwrap()).unwrap();
+        fs::write(&real, "{}").unwrap();
+        let link = dir.path().join(".claude.json");
+        symlink(&real, &link).unwrap();
+        add_mcp_server(&link, "mcpServers", "a", json!({"command": "x"})).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(json_file(&real)["mcpServers"]["a"].is_object());
+    }
+
+    #[test]
+    fn a_file_that_changed_since_it_was_read_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("c.json");
+        fs::write(&f, r#"{"a": 1}"#).unwrap();
+        let before = stamp(&f);
+        fs::write(&f, r#"{"a": 1, "saved_by_someone_else": true}"#).unwrap(); // another program saves in between
+        assert!(!write_json_guarded(&f, &Map::new(), Some(before)).unwrap());
+        assert_eq!(json_file(&f)["saved_by_someone_else"], true);
+        assert!(!dir.path().join("c.json.tmp").exists());
+        assert!(write_json_guarded(&f, &Map::new(), Some(stamp(&f))).unwrap()); // unchanged: written
+        assert!(json_file(&f).as_object().unwrap().is_empty());
+    }
+
+    #[test]
     fn write_json_keeps_backup_and_read_json_rejects_garbage() {
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("mcp.json");
@@ -701,6 +897,58 @@ mod tests {
         assert!(fs::symlink_metadata(dest.join("alias")).unwrap().file_type().is_symlink());
         let note = json_file(&dest.join(".brewcat-source.json"));
         assert_eq!(note, json!({"source": "o/r", "commit": "abc123", "installed_by": "brewcat"}));
+    }
+
+    #[test]
+    fn skill_dir_name_resolves_dot_paths_and_refuses_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill = dir.path().join("demo");
+        fs::create_dir_all(&skill).unwrap();
+        assert_eq!(skill_dir_name(&skill).as_deref(), Some("demo"));
+        assert_eq!(skill_dir_name(&skill.join(".")).as_deref(), Some("demo"));
+        assert_eq!(skill_dir_name(Path::new("/")), None);
+        assert_eq!(skill_dir_name(Path::new("")), None);
+    }
+
+    #[test]
+    fn install_skill_refuses_to_replace_the_whole_skills_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src/demo");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("SKILL.md"), "x").unwrap();
+        let root = dir.path().join("home/.claude/skills");
+        fs::create_dir_all(root.join("other")).unwrap();
+        fs::write(root.join("other/SKILL.md"), "keep").unwrap();
+        // what a skill folder named "." used to produce: root.join("")
+        assert!(install_skill(&src, &root.join(""), "o/r", "c").is_err());
+        assert!(install_skill(&src, &root, "o/r", "c").is_err());
+        assert!(root.join("other/SKILL.md").is_file());
+        // a "." folder installs under the real folder name
+        let dot = src.join(".");
+        install_skill(&dot, &root.join("demo"), "o/r", "c").unwrap();
+        assert!(root.join("demo/SKILL.md").is_file() && root.join("other/SKILL.md").is_file());
+    }
+
+    #[test]
+    fn a_failed_install_keeps_the_previous_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src/demo");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("SKILL.md"), "new").unwrap();
+        fs::write(src.join("secret.txt"), "x").unwrap();
+        fs::set_permissions(src.join("secret.txt"), fs::Permissions::from_mode(0o000)).unwrap(); // cannot be copied
+        let dest = dir.path().join("home/.claude/skills/demo");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("SKILL.md"), "old").unwrap();
+        let unreadable = fs::File::open(src.join("secret.txt")).is_err(); // running as root can read it anyway
+        let result = install_skill(&src, &dest, "o/r", "c");
+        fs::set_permissions(src.join("secret.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+        if unreadable {
+            assert!(result.is_err());
+            assert_eq!(fs::read_to_string(dest.join("SKILL.md")).unwrap(), "old");
+        }
+        let leftovers: Vec<_> = fs::read_dir(dest.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(leftovers.len(), 1, "no staging folder left behind: {leftovers:?}");
     }
 
     #[test]

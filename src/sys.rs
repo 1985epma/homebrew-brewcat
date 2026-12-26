@@ -7,6 +7,8 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -110,12 +112,26 @@ pub fn run_capture(argv: &[String], envs: &[(&str, &str)], timeout: Duration) ->
     let mut cmd = Command::new(prog);
     cmd.args(args).envs(envs.iter().copied()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0); // its own group, so a timeout can stop what the command spawned too
     let mut child = spawn_retrying(&mut cmd)?;
-    let reader = |mut pipe: Box<dyn Read + Send>| {
+    // Each reader appends to a shared buffer and signals when the pipe reaches EOF, so the caller can stop waiting
+    // for it (see below) and still keep what was read.
+    type Reader = (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>);
+    let reader = |mut pipe: Box<dyn Read + Send>| -> Reader {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let (done_tx, done_rx) = mpsc::channel();
+        let shared = buf.clone();
         thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).into_owned()
-        })
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => shared.lock().unwrap_or_else(|p| p.into_inner()).extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            let _ = done_tx.send(());
+        });
+        (buf, done_rx)
     };
     let out = reader(Box::new(child.stdout.take().expect("piped")));
     let err = reader(Box::new(child.stderr.take().expect("piped")));
@@ -139,8 +155,18 @@ pub fn run_capture(argv: &[String], envs: &[(&str, &str)], timeout: Duration) ->
         }
         thread::sleep(Duration::from_millis(4));
     };
-    let join = |h: thread::JoinHandle<String>| h.join().unwrap_or_default();
-    Ok(Captured { code: exit_code(status), stdout: join(out), stderr: join(err) })
+    // The command is gone, but something it started in the background (a daemon, a `&` job) may still hold the pipe
+    // open. Stop that group, then wait only a moment for the readers: the timeout must hold for the whole call.
+    // SAFETY: plain syscall; the group id is our child's pid because of process_group(0). Errors (the group is
+    // already empty) are fine to ignore.
+    unsafe { libc::killpg(child.id() as i32, libc::SIGKILL) };
+    let drain_deadline = Instant::now() + Duration::from_secs(2);
+    let collect = |(buf, done): Reader| {
+        let _ = done.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()));
+        let bytes = buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    Ok(Captured { code: exit_code(status), stdout: collect(out), stderr: collect(err) })
 }
 
 /// `argv` as owned strings, for callers that build commands from `&str` literals.
@@ -208,6 +234,26 @@ mod tests {
         let err = run_capture(&argv(&["sh", "-c", "sleep 30 & wait"]), &[], Duration::from_millis(300)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_background_job_holding_the_pipe_does_not_hang_the_call() {
+        let start = Instant::now();
+        let r = run_capture(&argv(&["sh", "-c", "sleep 30 & echo hi"]), &[], Duration::from_secs(20)).unwrap();
+        assert_eq!((r.code, r.stdout.as_str()), (0, "hi\n"));
+        assert!(start.elapsed() < Duration::from_secs(10), "took {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_daemon_that_left_the_group_cannot_hold_the_call_either() {
+        // setsid puts the sleeper in a session of its own, out of reach of killpg: only the bounded wait saves us
+        if which("setsid").is_none() {
+            return;
+        }
+        let start = Instant::now();
+        let r = run_capture(&argv(&["sh", "-c", "setsid sleep 30 & echo hi"]), &[], Duration::from_secs(20)).unwrap();
+        assert_eq!(r.stdout, "hi\n");
+        assert!(start.elapsed() < Duration::from_secs(10), "took {:?}", start.elapsed());
     }
 
     #[test]

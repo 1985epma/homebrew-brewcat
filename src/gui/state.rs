@@ -721,14 +721,31 @@ pub fn askpass_body(mac: bool) -> String {
     }
 }
 
-/// Create the SUDO_ASKPASS helper in `cfg` (never group/world readable) and return its path.
+/// Create the SUDO_ASKPASS helper in `cfg` (never group/world readable) and return its path. A helper that is
+/// already right is left alone (another brewcat, or a running sudo, may be executing it: rewriting a running script
+/// in place fails with "text file busy"); otherwise the new one is written next to it and renamed over it.
 pub fn ensure_askpass(cfg: &Path) -> Option<PathBuf> {
     let path = cfg.join("askpass.sh");
     fs::create_dir_all(cfg).ok()?;
-    let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o700).open(&path).ok()?;
-    file.write_all(askpass_body(sys::is_mac()).as_bytes()).ok()?;
-    drop(file);
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).ok()?;
+    let body = askpass_body(sys::is_mac());
+    let already_right = fs::metadata(&path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o777 == 0o700)
+        && fs::read(&path).is_ok_and(|current| current == body.as_bytes());
+    if already_right {
+        return Some(path);
+    }
+    let tmp = cfg.join(format!("askpass.sh.tmp-{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let written = (|| {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o700).open(&tmp)?;
+        file.write_all(body.as_bytes())?;
+        drop(file);
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700))?;
+        fs::rename(&tmp, &path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+        return None;
+    }
     Some(path)
 }
 
@@ -1194,5 +1211,24 @@ mod tests {
         let check = std::process::Command::new("bash").arg("-n").arg(&path).status().unwrap();
         assert!(check.success());
         assert!(ensure_askpass(&dir.path().join("cfg")).is_some()); // rewriting an existing helper works
+    }
+
+    #[test]
+    fn askpass_is_left_alone_when_right_and_replaced_atomically_when_not() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("cfg");
+        let path = ensure_askpass(&cfg).unwrap();
+        let inode = fs::metadata(&path).unwrap().ino();
+        assert_eq!(ensure_askpass(&cfg).unwrap(), path);
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode, "an up-to-date helper must not be rewritten");
+        // old content or wrong mode: replaced through a rename (new inode), private again, no temp file left
+        fs::write(&path, "#!/bin/sh\nold\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(ensure_askpass(&cfg).unwrap(), path);
+        assert_eq!(fs::read_to_string(&path).unwrap(), askpass_body(sys::is_mac()));
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o700);
+        let left: Vec<_> = fs::read_dir(&cfg).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["askpass.sh"]);
     }
 }

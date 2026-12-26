@@ -115,6 +115,8 @@ pub struct SkillsState {
     pub rows: Vec<SkillRow>,
     pub scanned_spec: String,
     pub scanned_commit: String,
+    /// The scanned source was cloned from GitHub (a local folder named like `owner/repo` is not).
+    pub scanned_remote: bool,
     /// The temporary clone the listed skills live in.
     pub tmp: Option<PathBuf>,
     pub scanning: bool,
@@ -138,6 +140,7 @@ impl SkillsState {
         self.cleanup_tmp();
         self.scanned_spec = ok.spec;
         self.scanned_commit = ok.commit;
+        self.scanned_remote = ok.remote;
         self.tmp = ok.tmp;
         self.rows = ok
             .skills
@@ -152,8 +155,8 @@ impl SkillsState {
         let (scope, project) = (self.bar.scope, self.bar.project.clone());
         for row in &mut self.rows {
             let mut flags: HashMap<&str, bool> = HashMap::new();
-            let folder_name = row.folder.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-            if !(scope == Scope::Project && project.is_none()) {
+            let folder_name = core::skill_dir_name(&row.folder);
+            if let Some(folder_name) = folder_name.filter(|_| !(scope == Scope::Project && project.is_none())) {
                 for (id, _) in TARGETS {
                     if let Ok(root) = core::skill_root(home, id, scope, project.as_deref()) {
                         flags.insert(id, root.join(&folder_name).exists());
@@ -174,8 +177,7 @@ impl SkillsState {
 
     /// The text of the confirmation: what is installed, from where, the warnings and the destinations.
     pub fn confirm_text(&self, plan: &SkillPlan, home: &Path) -> Result<String, core::Error> {
-        let names: Vec<String> =
-            plan.folders.iter().map(|f| f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
+        let names: Vec<String> = plan.folders.iter().map(|f| core::skill_dir_name(f).unwrap_or_default()).collect();
         let mut dests = Vec::new();
         for t in &plan.targets {
             dests.push(core::skill_root(home, t, plan.scope, plan.project.as_deref())?.to_string_lossy().into_owned());
@@ -187,7 +189,7 @@ impl SkillsState {
             format!(" @ {}", self.scanned_commit.chars().take(10).collect::<String>())
         };
         let mut lines = vec![format!("Install skill(s): {}", names.join(", ")), format!("Source: {source}{commit}")];
-        if !TRUSTED_SOURCES.contains(&self.scanned_spec.as_str()) {
+        if !(self.scanned_remote && TRUSTED_SOURCES.contains(&self.scanned_spec.as_str())) {
             lines.push(
                 "⚠ This source is not in brewcat's trusted list. A skill is a set of instructions (and sometimes scripts) your AI tool will follow. Review it before installing."
                     .to_string(),
@@ -215,7 +217,10 @@ impl SkillsState {
         let mut jobs = Vec::new();
         let mut log = Vec::new();
         for folder in &plan.folders {
-            let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let Some(name) = core::skill_dir_name(folder) else {
+                log.push((Tag::Err, format!("✗ {}: skipped, the folder has no name to install under\n", folder.display())));
+                continue;
+            };
             let links = core::unsafe_links(folder);
             if !links.is_empty() {
                 let shown: Vec<String> =
@@ -244,7 +249,7 @@ impl SkillsState {
     /// Install the front job and say how it went.
     pub fn install_front(&mut self) -> Option<(Tag, String)> {
         let job = self.jobs.pop_front()?;
-        let name = job.folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = core::skill_dir_name(&job.folder).unwrap_or_default();
         Some(match core::install_skill(&job.folder, &job.dest, &self.scanned_spec, &self.scanned_commit) {
             Ok(()) => (Tag::Info, format!("✓ {name} → {}\n", job.dest.display())),
             Err(e) => (Tag::Err, format!("✗ {name} → {}: {e}\n", job.dest.display())),
@@ -344,15 +349,30 @@ impl McpPlan {
     /// The text of the confirmation: the server, the warning for a custom command and the files that change.
     pub fn confirm_text(&self, home: &Path) -> Result<String, core::Error> {
         let mut files = Vec::new();
+        let mut replaced = Vec::new();
         for t in &self.targets {
-            files.push(core::mcp_file(home, t, self.scope, self.project.as_deref())?.0.to_string_lossy().into_owned());
+            let (path, key) = core::mcp_file(home, t, self.scope, self.project.as_deref())?;
+            if core::has_mcp_server(&path, key, &self.name) {
+                replaced.push(path.to_string_lossy().into_owned());
+            }
+            files.push(path.to_string_lossy().into_owned());
         }
-        let warn = if core::is_preset(&self.name, &self.command, &self.args) {
-            String::new()
-        } else {
-            "\n\n⚠ Custom command (not one of brewcat's built-in presets). It will run on your machine, with your permissions, whenever your AI tool starts this server. Only continue if you trust where it came from."
-                .to_string()
-        };
+        let mut warn = String::new();
+        if !core::is_preset(&self.name, &self.command, &self.args) {
+            warn.push_str("\n\n⚠ Custom command (not one of brewcat's built-in presets). It will run on your machine, with your permissions, whenever your AI tool starts this server. Only continue if you trust where it came from.");
+        } else if matches!(self.command.as_str(), "npx" | "uvx") {
+            warn.push_str(&format!(
+                "\n\n⚠ This preset downloads and runs a package ({}) from the internet, without a pinned version, each time your AI tool starts the server.",
+                self.command
+            ));
+        }
+        if !replaced.is_empty() {
+            warn.push_str(&format!(
+                "\n\n⚠ A server named '{}' already exists and will be replaced in:\n{}",
+                self.name,
+                replaced.join("\n")
+            ));
+        }
         Ok(format!("Add MCP server '{}'\n{} {}{warn}\n\nto:\n{}", self.name, self.command, self.args.join(" "), files.join("\n")))
     }
 
@@ -396,6 +416,7 @@ mod tests {
             spec: spec.to_string(),
             tmp: None,
             commit: "0123456789abcdef".to_string(),
+            remote: spec == "anthropics/skills",
             skills: folders
                 .iter()
                 .map(|f| FoundSkill { folder: f.clone(), name: f.file_name().unwrap().to_string_lossy().into_owned(), desc: String::new() })
@@ -489,10 +510,33 @@ mod tests {
         );
         assert!(text.ends_with(&format!("\ninto:\n{}\n{}", home.join(".claude/skills").display(), home.join(".copilot/skills").display())));
         st.scanned_spec = "anthropics/skills".to_string();
+        st.scanned_remote = true;
         assert!(!st.confirm_text(&plan, &home).unwrap().contains("trusted list"));
+        // a local folder that merely looks like owner/repo is not the trusted repository
+        st.scanned_remote = false;
+        assert!(st.confirm_text(&plan, &home).unwrap().contains("not in brewcat's trusted list"));
         st.scanned_spec = String::new();
         st.scanned_commit = String::new();
         assert!(st.confirm_text(&plan, &home).unwrap().contains("Source: local folder\n"));
+    }
+
+    #[test]
+    fn a_dot_folder_installs_under_its_real_name_and_never_over_the_skills_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let a = skill(dir.path(), "alpha");
+        fs::create_dir_all(home.join(".claude/skills/other")).unwrap();
+        fs::write(home.join(".claude/skills/other/SKILL.md"), "keep").unwrap();
+        let st = SkillsState::new();
+        let dot = a.join("."); // what a source of "." produces
+        let plan = SkillPlan { folders: vec![dot], targets: vec!["claude"], scope: Scope::User, project: None };
+        let (jobs, _) = st.build_jobs(&plan, &home);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].dest, home.join(".claude/skills/alpha"));
+        let mut st = SkillsState::new();
+        st.jobs = jobs.into();
+        st.install_front().unwrap();
+        assert!(home.join(".claude/skills/alpha/SKILL.md").is_file() && home.join(".claude/skills/other/SKILL.md").is_file());
     }
 
     #[test]
@@ -599,11 +643,28 @@ mod tests {
         let text = preset.confirm_text(home).unwrap();
         assert_eq!(
             text,
-            "Add MCP server 'memory'\nnpx -y @modelcontextprotocol/server-memory\n\nto:\n/home/u/.claude.json\n/home/u/.kiro/settings/mcp.json"
+            "Add MCP server 'memory'\nnpx -y @modelcontextprotocol/server-memory\n\n⚠ This preset downloads and runs a package (npx) from the internet, without a pinned version, each time your AI tool starts the server.\n\nto:\n/home/u/.claude.json\n/home/u/.kiro/settings/mcp.json"
         );
+        assert!(!text.contains("Custom command"));
         st.form.args.push_str(" --evil");
         let custom = st.prepare(vec!["claude"], Scope::User, None).unwrap();
         assert!(custom.confirm_text(home).unwrap().contains("⚠ Custom command (not one of brewcat's built-in presets)"));
+    }
+
+    #[test]
+    fn confirmation_says_when_an_existing_server_will_be_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        fs::write(home.join(".claude.json"), r#"{"mcpServers": {"memory": {"command": "old"}}}"#).unwrap();
+        let mut st = McpState::new();
+        st.pick_preset(1);
+        let plan = st.prepare(vec!["claude", "kiro"], Scope::User, None).unwrap();
+        let text = plan.confirm_text(home).unwrap();
+        let replaced = format!("already exists and will be replaced in:\n{}", home.join(".claude.json").display());
+        assert!(text.contains(&replaced), "{text}");
+        assert!(!text.contains(&format!("replaced in:\n{}", home.join(".kiro/settings/mcp.json").display())));
+        let fresh = tempfile::tempdir().unwrap();
+        assert!(!plan.confirm_text(fresh.path()).unwrap().contains("will be replaced"));
     }
 
     #[test]

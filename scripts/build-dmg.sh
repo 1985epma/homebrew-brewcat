@@ -50,7 +50,7 @@ PLIST
 
 # Ad-hoc sign (no Apple Developer ID): satisfies Apple Silicon's signature requirement. Gatekeeper will
 # still warn for downloaded copies because the app is not notarized, so the DMG ships instructions.
-codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || echo "warning: ad-hoc codesign failed"
+codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || { echo "build-dmg: ad-hoc codesign failed; refusing to build an unsigned app" >&2; exit 1; }
 
 STAGE="dist/dmg"
 mkdir -p "$STAGE" && cp -R "$APP" "$STAGE/" && ln -s /Applications "$STAGE/Applications"
