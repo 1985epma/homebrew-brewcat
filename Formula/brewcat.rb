@@ -1,8 +1,8 @@
 class Brewcat < Formula
   desc "Visual catalog of Homebrew packages, skills and MCP servers for devs and gamers"
   homepage "https://github.com/1985epma/homebrew-brewcat"
-  url "https://github.com/1985epma/homebrew-brewcat/archive/refs/tags/v0.2.1.tar.gz"
-  sha256 "9de7870f167c3f70ceec11a7d49a65ab4c51dc7bb7964a1aa4df9589a490a4ba"
+  url "https://github.com/1985epma/homebrew-brewcat/archive/refs/tags/v0.2.2.tar.gz"
+  sha256 "e1a21e5ae0820affc0cf92d23bc066ad8f6222ab3e7b7b6c80fe8a943bd076ec"
   license "MIT"
 
   depends_on "rust" => :build

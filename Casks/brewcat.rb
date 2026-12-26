@@ -1,6 +1,6 @@
 cask "brewcat" do
-  version "0.2.1"
-  sha256 "6106dce7b0f5e16f9b263846c70ead589a7d57061122b04b816daca59c618f01"
+  version "0.2.2"
+  sha256 "7d4ac41a179cb476f4a860a7e4a6bd42a5eb479b5cb70a9f5165e9039e01e86e"
 
   url "https://github.com/1985epma/homebrew-brewcat/releases/download/v#{version}/brewcat-#{version}.dmg"
   name "brewcat"
