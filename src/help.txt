@@ -44,6 +44,16 @@ PACKAGES TAB
   Bottom bar  The status line, "Copy log" and "Retry failed" (re-runs only the packages that failed).
               "▸ Log" opens the command output; it opens by itself while brew runs.
 
+  Filters     "All / Installed / Not installed" next to the platform. Click a column title to sort
+              (once ascending, twice descending, three times back to the natural order).
+  Row menu    The "⋯" at the end of a row: install, uninstall, add to the list, copy the command,
+              open the page. Double-click a row to add it to or remove it from your list.
+  Counts      The number next to each category follows the profile, platform, search and filter.
+  Small window  Under ~880 px the category list becomes a drop-down; under ~700 px the details panel
+              is hidden (the row menu still has every action).
+  Empty views A view with nothing in it says why and offers the way out (clear the search, look in
+              all of Homebrew, show every status).
+
 SKILLS TAB
   1. Enter a GitHub repo (owner/repo or URL, e.g. anthropics/skills) or pick a local folder.
   2. Scan, tick the skills, choose where to install and click "Install selected skills".
@@ -60,6 +70,12 @@ MCP TAB
                  Kiro    ~/.kiro/settings/mcp.json or <project>/.kiro/settings/mcp.json
                  VS Code user mcp.json or <project>/.vscode/mcp.json
   A .bak copy of each config is kept. Most presets need node (npx) or uv (uvx).
+
+SHORTCUTS
+  ⌘K or Ctrl+K   jump to the search box        /        the same, when nothing is being typed
+  Esc            clear the search              F1       this guide
+  ⌘1 ⌘2 ⌘3       Packages, Skills, MCP tabs    ⌘R       re-read what is installed
+  (Ctrl instead of ⌘ outside macOS.)
 
 SAFETY
   brewcat always asks for confirmation before installing or uninstalling anything.

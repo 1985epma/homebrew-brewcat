@@ -127,7 +127,7 @@ impl BrewcatApp {
                     .weak(),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Install selected skills").clicked() {
+                if ui.add(crate::gui::theme::primary_button(ui, "Install selected skills", 0.0)).clicked() {
                     self.install_skills();
                 }
             });
@@ -274,7 +274,7 @@ impl BrewcatApp {
                 .weak(),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button("Install MCP server").clicked() {
+            if ui.add(crate::gui::theme::primary_button(ui, "Install MCP server", 0.0)).clicked() {
                 self.install_mcp();
             }
         });

@@ -45,7 +45,7 @@ pub fn run() -> i32 {
         .with_title("brewcat")
         .with_app_id("brewcat")
         .with_inner_size([1180.0, 720.0])
-        .with_min_inner_size([960.0, 600.0])
+        .with_min_inner_size([700.0, 520.0])
         .with_icon(Arc::new(icon));
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     let result = eframe::run_native(
