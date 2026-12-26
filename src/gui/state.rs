@@ -149,6 +149,45 @@ pub fn page_url(item: &Item) -> String {
     format!("https://formulae.brew.sh/{}/{}", item.kind.as_str(), item.name)
 }
 
+/// The "All / Installed / Not installed" chips above the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StatusFilter {
+    #[default]
+    All,
+    Installed,
+    NotInstalled,
+}
+
+impl StatusFilter {
+    pub const CHIPS: [StatusFilter; 3] = [StatusFilter::All, StatusFilter::Installed, StatusFilter::NotInstalled];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StatusFilter::All => "All",
+            StatusFilter::Installed => "Installed",
+            StatusFilter::NotInstalled => "Not installed",
+        }
+    }
+
+    fn keeps(self, installed: bool) -> bool {
+        match self {
+            StatusFilter::All => true,
+            StatusFilter::Installed => installed,
+            StatusFilter::NotInstalled => !installed,
+        }
+    }
+}
+
+/// The column the table is sorted by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortKey {
+    /// Installed first.
+    Status,
+    Name,
+    Type,
+    Category,
+}
+
 /// Everything the Packages tab shows and lets you pick.
 #[derive(Debug)]
 pub struct Model {
@@ -166,6 +205,11 @@ pub struct Model {
     pub rows: Vec<Row>,
     /// `Obj::id` of the selected row.
     pub selected: Option<String>,
+    pub filter: StatusFilter,
+    /// The sorted column and whether it goes up. None: the natural order of the list.
+    pub sort: Option<(SortKey, bool)>,
+    /// How many entries each category of the list has for the current profile, platform, search and filter.
+    counts: HashMap<String, usize>,
 }
 
 impl Default for Model {
@@ -188,6 +232,9 @@ impl Model {
             known_extra: HashMap::new(),
             rows: Vec::new(),
             selected: None,
+            filter: StatusFilter::All,
+            sort: None,
+            counts: HashMap::new(),
         };
         m.refresh();
         m
@@ -347,11 +394,74 @@ impl Model {
                 pairs
             };
             rows.extend(pairs.iter().map(|(i, r)| self.item_row(i, r)));
+            rows.retain(|r| self.filter.keeps(r.installed));
         }
+        self.sort_rows(&mut rows);
         self.rows = rows;
+        self.recount();
         if self.selected.as_ref().is_some_and(|id| !self.rows.iter().any(|r| &r.obj.id() == id)) {
             self.selected = None;
         }
+    }
+
+    fn sort_rows(&self, rows: &mut [Row]) {
+        let Some((key, up)) = self.sort else { return };
+        rows.sort_by(|a, b| {
+            let order = match key {
+                SortKey::Status => b.installed.cmp(&a.installed).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                SortKey::Type => a.kind.cmp(&b.kind).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                SortKey::Category => a.category.cmp(&b.category).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            };
+            if up { order } else { order.reverse() }
+        });
+    }
+
+    /// A click on a column header: ascending, then descending, then back to the natural order.
+    pub fn toggle_sort(&mut self, key: SortKey) {
+        self.sort = match self.sort {
+            Some((k, true)) if k == key => Some((key, false)),
+            Some((k, false)) if k == key => None,
+            _ => Some((key, true)),
+        };
+        self.refresh();
+    }
+
+    pub fn set_filter(&mut self, filter: StatusFilter) {
+        self.filter = filter;
+        self.refresh();
+    }
+
+    /// The number shown next to a category in the list. None for the ones that cannot be counted cheaply
+    /// (Suggestions).
+    pub fn count(&self, category: &str) -> Option<usize> {
+        self.counts.get(category).copied()
+    }
+
+    fn recount(&mut self) {
+        let cat = catalog();
+        let q = self.search.trim().to_lowercase();
+        let on_platform = |i: &&Item| i.on(&self.platform);
+        let base: Vec<&Item> = cat.items.iter().filter(|i| self.matches(i) && self.filter.keeps(self.is_installed(i))).collect();
+        let extra = self.extra.iter().filter(on_platform).filter(|i| self.filter.keeps(self.is_installed(i))).count();
+        let prof = self.visible_profile();
+        let kits = cat
+            .kits
+            .iter()
+            .filter(|k| prof.is_none_or(|p| k.profile == p))
+            .filter(|k| q.is_empty() || format!("{}{}", k.name, k.desc).to_lowercase().contains(&q))
+            .count();
+        let in_list =
+            self.cart.iter().filter_map(|k| self.lookup(k)).filter(|i| self.matches(i) && self.filter.keeps(self.is_installed(i))).count();
+        let mut counts = HashMap::new();
+        counts.insert(ALL.to_string(), base.len() + extra);
+        counts.insert(KITS.to_string(), kits);
+        counts.insert(CART.to_string(), in_list);
+        counts.insert(SEARCH.to_string(), extra);
+        for c in cat.categories(prof) {
+            counts.insert(c.to_string(), base.iter().filter(|i| i.in_category(c)).count());
+        }
+        self.counts = counts;
     }
 
     pub fn selected_row(&self) -> Option<&Row> {
