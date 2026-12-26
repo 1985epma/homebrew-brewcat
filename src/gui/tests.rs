@@ -1010,9 +1010,12 @@ fn escape_clears_the_search() {
 use crate::gui::app::RowAction;
 use crate::gui::state::{ALL, Installed, SortKey, StatusFilter};
 
-/// An app that has two known packages installed (a formula and a cask of the catalog).
+/// An app that has two known packages installed (a formula and a cask of the catalog). Casks exist only on macOS,
+/// so the platform is fixed to mac whatever the machine running the tests is.
 fn app_with_installed(dir: &Path) -> (BrewcatApp, String, String) {
     let mut app = app_in(dir, Some("/fake/brew".into()));
+    app.model.platform = catalog::MAC.to_string();
+    app.model.refresh();
     let f = catalog().items.iter().find(|i| i.kind == Kind::Formula && i.on(&app.model.platform)).unwrap().name.clone();
     let c = catalog().items.iter().find(|i| i.kind == Kind::Cask && i.on(&app.model.platform)).unwrap().name.clone();
     app.model.set_installed(Installed { formula: [f.clone()].into(), cask: [c.clone()].into() });
