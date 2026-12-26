@@ -4,6 +4,7 @@
 //! - `extras`: the same for the Skills and MCP tabs
 //! - `worker`: work off the window's thread and the messages it sends back
 //! - `dialogs`: modal questions, as values in a queue
+//! - `theme`: the black and the light look
 //! - `app`, `tabs`: the app itself and its drawing
 
 pub mod app;
@@ -11,6 +12,7 @@ pub mod dialogs;
 pub mod extras;
 pub mod state;
 pub mod tabs;
+pub mod theme;
 pub mod worker;
 
 #[cfg(test)]
@@ -49,7 +51,10 @@ pub fn run() -> i32 {
     let result = eframe::run_native(
         "brewcat",
         options,
-        Box::new(|cc| Ok(Box::new(app::BrewcatApp::new(cc.egui_ctx.clone(), app::Options::from_env())))),
+        Box::new(|cc| {
+            theme::apply(&cc.egui_ctx);
+            Ok(Box::new(app::BrewcatApp::new(cc.egui_ctx.clone(), app::Options::from_env())))
+        }),
     );
     match result {
         Ok(()) => 0,
