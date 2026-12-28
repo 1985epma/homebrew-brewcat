@@ -1598,10 +1598,21 @@ fn category_row(ui: &mut egui::Ui, name: &str, count: Option<usize>, selected: b
         painter.rect_filled(rect, 5.0, p.hover);
     }
     let font = TextStyle::Body.resolve(ui.style());
-    painter.text(rect.left_center() + egui::vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, name, font.clone(), p.text);
-    if let Some(n) = count {
-        let small = egui::FontId::proportional(font.size - 2.0);
-        painter.text(rect.right_center() - egui::vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, n.to_string(), small, p.weak);
+    // The count first, so that the name can leave it room: a long name ends in "…" instead of running into the number.
+    let count_galley = count.map(|n| painter.layout_no_wrap(n.to_string(), egui::FontId::proportional(font.size - 2.0), p.weak));
+    let reserved = count_galley.as_ref().map_or(0.0, |g| g.size().x + 8.0);
+    let mut name_job = egui::text::LayoutJob::simple_singleline(name.to_owned(), font, p.text);
+    name_job.wrap = egui::text::TextWrapping {
+        max_width: (rect.width() - 16.0 - reserved).max(20.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let name_galley = painter.layout_job(name_job);
+    painter.galley(rect.left_center() + egui::vec2(8.0, -name_galley.size().y / 2.0), name_galley, p.text);
+    if let Some(galley) = count_galley {
+        let at = rect.right_center() - egui::vec2(8.0 + galley.size().x, galley.size().y / 2.0);
+        painter.galley(at, galley, p.weak);
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

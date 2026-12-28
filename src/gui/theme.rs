@@ -1,9 +1,16 @@
-//! The look of the window: a true-black dark theme and a light one, both with a single accent colour.
+//! The look of the window: a true-black dark theme and a light one, both with a single accent colour, and the Inter
+//! typeface.
 //!
-//! `apply` installs both as the egui visuals; `palette(ui)` gives the colours the drawing code needs for things
-//! egui has no slot for (the installed dot, the log colours, the primary and the danger button).
+//! `apply` installs both as the egui visuals and Inter as the text font; `palette(ui)` gives the colours the drawing
+//! code needs for things egui has no slot for (the installed dot, the log colours, the primary and the danger button).
 
-use eframe::egui::{self, Color32, CornerRadius, Stroke, Visuals};
+use std::sync::Arc;
+
+use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke, Visuals};
+
+/// Inter Regular 4.1, by The Inter Project Authors, under the SIL Open Font License 1.1 (assets/fonts/Inter-LICENSE.txt).
+/// It is used unchanged.
+const INTER_REGULAR: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular.ttf");
 
 /// The colours of one theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,8 +154,29 @@ fn visuals(p: Palette, base: Visuals) -> Visuals {
     v
 }
 
-/// Install both themes. egui picks the one the system uses (and follows it when it changes).
+/// egui's own fonts with Inter in front of the proportional ones. What Inter does not have (▸ ▾ ⋯, emoji) falls back
+/// to the fonts egui ships; the monospace font stays as it is.
+fn fonts() -> FontDefinitions {
+    let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert("Inter".to_owned(), Arc::new(FontData::from_static(INTER_REGULAR)));
+    fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "Inter".to_owned());
+    fonts
+}
+
+/// Inter is about 5% wider than the font egui starts with (and has a taller x-height, so it reads larger): at 12.5
+/// instead of egui's 13 the names, counts and table columns take the room they did before.
+const TEXT_SIZE: f32 = 12.5;
+
+/// Install both themes and the font. egui picks the theme the system uses (and follows it when it changes).
 pub fn apply(ctx: &egui::Context) {
+    ctx.set_fonts(fonts());
+    ctx.all_styles_mut(|style| {
+        for text_style in [egui::TextStyle::Body, egui::TextStyle::Button] {
+            if let Some(font) = style.text_styles.get_mut(&text_style) {
+                font.size = TEXT_SIZE;
+            }
+        }
+    });
     ctx.set_visuals_of(egui::Theme::Dark, visuals(DARK, Visuals::dark()));
     ctx.set_visuals_of(egui::Theme::Light, visuals(LIGHT, Visuals::light()));
 }
@@ -184,5 +212,36 @@ mod tests {
         assert_eq!(palette_for(false), LIGHT);
         assert_ne!(DARK.text, DARK.bg);
         assert_ne!(LIGHT.text, LIGHT.bg);
+    }
+
+    #[test]
+    fn inter_comes_first_for_text_and_the_monospace_font_is_left_alone() {
+        let defaults = FontDefinitions::default();
+        let ours = fonts();
+        let proportional = &ours.families[&FontFamily::Proportional];
+        assert_eq!(proportional.first().map(String::as_str), Some("Inter"));
+        assert_eq!(proportional[1..], defaults.families[&FontFamily::Proportional][..], "egui's fonts stay as the fallback");
+        assert_eq!(ours.families[&FontFamily::Monospace], defaults.families[&FontFamily::Monospace]);
+    }
+
+    #[test]
+    fn the_embedded_font_is_the_real_file_and_its_licence_travels_with_it() {
+        assert_eq!(&INTER_REGULAR[..4], &[0, 1, 0, 0], "a TrueType file");
+        assert!(INTER_REGULAR.len() > 300_000, "not a stub");
+        let licence = include_str!("../../assets/fonts/Inter-LICENSE.txt");
+        assert!(licence.contains("SIL OPEN FONT LICENSE Version 1.1") && licence.contains("The Inter Project Authors"));
+    }
+
+    #[test]
+    fn text_with_symbols_inter_lacks_still_lays_out() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut width = 0.0;
+        ctx.run_ui(Default::default(), |ui| {
+            let galley = ui.painter().layout_no_wrap("⌘K ▸ ▾ ⋯ → ● café".to_owned(), egui::FontId::proportional(14.0), Color32::WHITE);
+            width = galley.size().x;
+        })
+        .drop_without_applying_deltas();
+        assert!(width > 40.0, "got {width}");
     }
 }

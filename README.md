@@ -178,4 +178,4 @@ MCP configs are edited in place and a `.bak` copy is kept.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The window uses the [Inter](https://github.com/rsms/inter) typeface (© The Inter Project Authors), embedded unchanged under the [SIL Open Font License 1.1](assets/fonts/Inter-LICENSE.txt).
