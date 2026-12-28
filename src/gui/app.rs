@@ -398,13 +398,15 @@ impl BrewcatApp {
 
     /// The search box changed: filter now, and ask all of Homebrew a moment later.
     pub fn on_search_changed(&mut self) {
-        self.model.refresh();
         let q = self.model.search.trim().to_string();
         if q.chars().count() < 2 || self.brew.is_none() {
+            // what Homebrew found for the old text goes away before the rows are rebuilt, not after
             self.model.extra.clear();
             self.search_deadline = None;
+            self.model.refresh();
             return;
         }
+        self.model.refresh();
         self.search_deadline = Some(Instant::now() + Duration::from_millis(400));
         self.ctx.request_repaint_after(Duration::from_millis(420));
     }
@@ -518,6 +520,9 @@ impl BrewcatApp {
             return;
         };
         if self.busy {
+            // The plan or the question was answered while another run is going: say so, never drop it silently.
+            self.log(Tag::Info, "brew is still running something else. Wait for it to end, then try again.\n");
+            self.toast("brew is busy: nothing was started".to_string(), false);
             return;
         }
         self.busy = true;
@@ -625,9 +630,8 @@ impl BrewcatApp {
                 self.skills.jobs.pop_front();
                 self.skills.busy = true;
                 self.set_status("Installing skills…");
-                let (source, commit) = (self.skills.scanned_spec.clone(), self.skills.scanned_commit.clone());
                 self.notifier().spawn(Job::SkillCopy, move |n| {
-                    let (tag, line) = SkillsState::install_job(&job, &source, &commit);
+                    let (tag, line) = SkillsState::install_job(&job);
                     n.send(Msg::SkillInstalled(tag, line));
                 });
                 return; // the marks are refreshed when it reports back

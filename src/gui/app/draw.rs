@@ -18,10 +18,13 @@ const TOP_BAR_RIGHT: f32 = 290.0;
 impl BrewcatApp {
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
-            self.show_help = true;
+        // A question on the screen takes the keyboard: the shortcuts would act on what the dialog covers.
+        if self.dialogs.is_empty() {
+            if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
+                self.show_help = true;
+            }
+            self.search_shortcuts(&ctx);
         }
-        self.search_shortcuts(&ctx);
         egui::Panel::top("topbar").show(ui, |ui| self.top_bar(ui));
         // The first bottom panel added sits lowest: the status bar is always there, the log opens above it.
         egui::Panel::bottom("statusbar").show(ui, |ui| self.status_bar(ui));
@@ -89,7 +92,7 @@ impl BrewcatApp {
         } else if tab3 {
             self.tab = Tab::Mcp;
         }
-        if refresh {
+        if refresh && !self.busy && !self.loading_installed {
             self.refresh_installed();
         }
         if command_k || slash {

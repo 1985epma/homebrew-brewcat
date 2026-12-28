@@ -216,7 +216,7 @@ impl Model {
     }
 
     fn kit_row(&self, kit: &Kit) -> Row {
-        let items: Vec<Item> = kit.keys.iter().filter_map(|k| self.lookup(k)).collect();
+        let items = self.kit_items(kit);
         let done = items.iter().filter(|i| self.is_installed(i)).count();
         Row {
             obj: Obj::Kit(kit.clone()),
@@ -239,7 +239,7 @@ impl Model {
         if self.category == KITS {
             let prof = self.visible_profile();
             for kit in &cat.kits {
-                if prof.is_some_and(|p| kit.profile != p) {
+                if prof.is_some_and(|p| kit.profile != p) || !self.kit_listed(kit) {
                     continue;
                 }
                 if !q.is_empty() && !format!("{}{}", kit.name, kit.desc).to_lowercase().contains(&q) {
@@ -338,7 +338,7 @@ impl Model {
         let kits = cat
             .kits
             .iter()
-            .filter(|k| prof.is_none_or(|p| k.profile == p))
+            .filter(|k| prof.is_none_or(|p| k.profile == p) && self.kit_listed(k))
             .filter(|k| q.is_empty() || format!("{}{}", k.name, k.desc).to_lowercase().contains(&q))
             .count();
         let in_list =
@@ -393,6 +393,12 @@ impl Model {
         }
         self.refresh();
         true
+    }
+
+    /// A kit is listed only when something in it exists on the chosen platform: a kit of Mac apps has nothing to
+    /// show or to install on Linux.
+    fn kit_listed(&self, kit: &Kit) -> bool {
+        !self.kit_items(kit).is_empty()
     }
 
     /// The items of a kit that exist on the chosen platform.
