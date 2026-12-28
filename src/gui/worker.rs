@@ -12,6 +12,7 @@ use crate::brewenv;
 use crate::brewrunner::{BrewRunner, Tag};
 use crate::catalog::{Item, Kind, catalog};
 use crate::extras_core as core;
+use crate::gui::extras::SkillJob;
 use crate::gui::state::{BatchResult, Installed, ensure_askpass};
 use crate::sys;
 
@@ -47,6 +48,13 @@ pub enum Msg {
         cancelled: bool,
     },
     Scan(Result<ScanOk, String>),
+    /// The skills to copy are vetted (symlinks leaving a folder are already left out and reported in `log`).
+    SkillJobs {
+        jobs: Vec<SkillJob>,
+        log: Vec<(Tag, String)>,
+    },
+    /// One skill was copied (or failed): how it went.
+    SkillInstalled(Tag, String),
     RosettaDone,
 }
 
@@ -82,7 +90,7 @@ pub fn read_installed(brew: &str) -> Result<Installed, String> {
     let list = |kind: &str| -> Result<std::collections::HashSet<String>, String> {
         let argv = brewenv::brew_command(brew, &["list", &format!("--{kind}"), "-1"]);
         match sys::run_capture(&argv, &[], Duration::from_secs(60)) {
-            Ok(c) if c.code == 0 => Ok(c.stdout.split_whitespace().map(String::from).collect()),
+            Ok(c) if c.code == 0 && !c.truncated => Ok(c.stdout.split_whitespace().map(String::from).collect()),
             Ok(c) => Err(format!("could not read the installed {kind} list (brew exited with {})", c.code)),
             Err(e) => Err(format!("could not read the installed {kind} list: {e}")),
         }

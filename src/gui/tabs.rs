@@ -61,8 +61,8 @@ impl BrewcatApp {
     // ───────────────────────── Skills ─────────────────────────
     pub fn scan_skills(&mut self) {
         let spec = self.skills.source.trim().to_string();
-        if spec.is_empty() || self.skills.scanning {
-            return;
+        if spec.is_empty() || self.skills.scanning || self.skills.busy {
+            return; // a scan replaces the temporary clone that a running install is copying from
         }
         self.skills.scanning = true;
         self.log(Tag::Info, &format!("\nScanning skills from {spec} …\n"));
@@ -72,6 +72,9 @@ impl BrewcatApp {
 
     /// "Install selected skills": ask first, with the source, warnings and destinations.
     pub fn install_skills(&mut self) {
+        if self.skills.busy {
+            return;
+        }
         let folders: Vec<PathBuf> = self.skills.checked().iter().map(|r| r.folder.clone()).collect();
         if folders.is_empty() {
             self.info("Skills", "Select one or more skills first (scan a source).");
@@ -105,7 +108,12 @@ impl BrewcatApp {
             {
                 self.skills.source = folder.to_string_lossy().into_owned();
             }
-            if ui.add_enabled(!self.skills.scanning, egui::Button::new(if self.skills.scanning { "Scanning…" } else { "Scan" })).clicked()
+            if ui
+                .add_enabled(
+                    !self.skills.scanning && !self.skills.busy,
+                    egui::Button::new(if self.skills.scanning { "Scanning…" } else { "Scan" }),
+                )
+                .clicked()
             {
                 self.scan_skills();
             }
@@ -127,7 +135,9 @@ impl BrewcatApp {
                     .weak(),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(crate::gui::theme::primary_button(ui, "Install selected skills", 0.0)).clicked() {
+                let button =
+                    crate::gui::theme::primary_button(ui, if self.skills.busy { "Installing…" } else { "Install selected skills" }, 0.0);
+                if ui.add_enabled(!self.skills.busy, button).clicked() {
                     self.install_skills();
                 }
             });

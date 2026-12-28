@@ -14,7 +14,7 @@ use crate::brewenv;
 use crate::brewrunner::{BrewRunner, Tag};
 use crate::catalog::Item;
 use crate::gui::dialogs::{self, Answer, Dialog, Then};
-use crate::gui::extras::{McpState, SkillsState};
+use crate::gui::extras::{McpState, SkillPlan, SkillsState};
 use crate::gui::state::{
     ALL, CloseAction, Empty, InstallOutcome, InstallRequest, KITS, Model, Obj, PROFILES, PackagesLayout, Row, SEARCH, SortKey,
     StatusFilter, batch_summary, brew_line, claim_welcome, close_action, page_url, rosetta_flag, rosetta_present, rosetta_wanted, system,
@@ -27,6 +27,9 @@ use crate::{catalog, doctor, launcher, logo, sys};
 
 /// Computes the plan text for an install (the real one asks brew; tests swap it).
 pub type PlanFn = Arc<dyn Fn(&str, &[Item]) -> String + Send + Sync>;
+
+/// Lines kept in the log. Older ones are dropped, so a long session cannot grow the window's memory without end.
+pub const MAX_LOG_LINES: usize = 20_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -105,7 +108,6 @@ pub struct BrewcatApp {
     pub failed_cmds: Vec<Vec<String>>,
     pub status: String,
     pub log_lines: Vec<(Tag, String)>,
-    pub log_text: String,
     pub dialogs: VecDeque<Dialog>,
     pub tab: Tab,
     pub show_help: bool,
@@ -159,7 +161,6 @@ impl BrewcatApp {
             failed_cmds: Vec::new(),
             status: String::new(),
             log_lines: Vec::new(),
-            log_text: String::new(),
             dialogs: VecDeque::new(),
             tab: Tab::Packages,
             show_help: false,
@@ -196,10 +197,22 @@ impl BrewcatApp {
 
     // ───────────────────────── log, status, clipboard ─────────────────────────
     pub fn log(&mut self, tag: Tag, text: &str) {
-        self.log_text.push_str(text);
         for line in text.split_inclusive('\n') {
             self.log_lines.push((tag, line.trim_end_matches('\n').to_string()));
         }
+        // a long session (or a huge brew output) must not grow the window's memory without end: keep the newest lines
+        if self.log_lines.len() > MAX_LOG_LINES {
+            self.log_lines.drain(..self.log_lines.len() - MAX_LOG_LINES);
+        }
+    }
+
+    /// The log as plain text, one line per entry (what "Copy log" puts on the clipboard).
+    pub fn log_text(&self) -> String {
+        self.log_lines.iter().fold(String::new(), |mut text, (_, line)| {
+            text.push_str(line);
+            text.push('\n');
+            text
+        })
     }
 
     pub fn set_status(&mut self, text: impl Into<String>) {
@@ -218,7 +231,7 @@ impl BrewcatApp {
     }
 
     pub fn copy_log(&mut self) {
-        let text = self.log_text.clone();
+        let text = self.log_text();
         self.copy(text);
         self.set_status("Log copied to clipboard.");
     }
@@ -305,6 +318,19 @@ impl BrewcatApp {
                     }
                     Err(e) => self.log(Tag::Err, &format!("Scan failed: {e}\n")),
                 }
+            }
+            Msg::SkillJobs { jobs, log } => {
+                self.skills.busy = false;
+                for (tag, line) in log {
+                    self.log(tag, &line);
+                }
+                self.skills.jobs = jobs.into();
+                self.pump_skill_jobs();
+            }
+            Msg::SkillInstalled(tag, line) => {
+                self.skills.busy = false;
+                self.log(tag, &line);
+                self.pump_skill_jobs();
             }
             Msg::RosettaDone => self.finish(),
         }
@@ -523,14 +549,7 @@ impl BrewcatApp {
                     self.log(Tag::Info, "Rosetta 2 skipped. Install later with: softwareupdate --install-rosetta --agree-to-license\n");
                 }
             }
-            Then::Skills(plan) if yes => {
-                let (jobs, log) = self.skills.build_jobs(&plan, &self.home);
-                for (tag, line) in log {
-                    self.log(tag, &line);
-                }
-                self.skills.jobs = jobs.into();
-                self.pump_skill_jobs();
-            }
+            Then::Skills(plan) if yes => self.start_skill_install(&plan),
             Then::Replace(_) => {
                 if yes {
                     if let Some(job) = self.skills.jobs.front_mut() {
@@ -551,22 +570,43 @@ impl BrewcatApp {
         }
     }
 
-    /// Install skills until one needs an answer (its folder exists), then wait for it.
+    /// Vet the chosen skills (a walk over every folder) on a worker, then queue the copies.
+    fn start_skill_install(&mut self, plan: &SkillPlan) {
+        if self.skills.busy {
+            return;
+        }
+        self.skills.busy = true;
+        self.set_status("Checking skills…");
+        let (plan, home, n) = (plan.clone(), self.home.clone(), self.notifier());
+        std::thread::spawn(move || {
+            let (jobs, log) = SkillsState::build_jobs(&plan, &home);
+            n.send(Msg::SkillJobs { jobs, log });
+        });
+    }
+
+    /// Install skills until one needs an answer (its folder exists), then wait for it. Each copy runs on a worker
+    /// and calls this again when it is done, so a big skill never freezes the window.
     pub fn pump_skill_jobs(&mut self) {
         use crate::gui::extras::JobStep;
-        loop {
-            match self.skills.next_step() {
-                JobStep::Done => break,
-                JobStep::AskReplace(dest) => {
-                    let text = format!("{}\nalready exists. Replace it?", dest.display());
-                    self.push_dialog(Dialog::Confirm { title: "Overwrite".to_string(), text, then: Then::Replace(dest) });
-                    break;
-                }
-                JobStep::Install(_) => {
-                    if let Some((tag, line)) = self.skills.install_front() {
-                        self.log(tag, &line);
-                    }
-                }
+        if self.skills.busy {
+            return; // a worker will call this again
+        }
+        match self.skills.next_step() {
+            JobStep::Done => self.set_status(""),
+            JobStep::AskReplace(dest) => {
+                let text = format!("{}\nalready exists. Replace it?", dest.display());
+                self.push_dialog(Dialog::Confirm { title: "Overwrite".to_string(), text, then: Then::Replace(dest) });
+            }
+            JobStep::Install(job) => {
+                self.skills.jobs.pop_front();
+                self.skills.busy = true;
+                self.set_status("Installing skills…");
+                let (source, commit, n) = (self.skills.scanned_spec.clone(), self.skills.scanned_commit.clone(), self.notifier());
+                std::thread::spawn(move || {
+                    let (tag, line) = SkillsState::install_job(&job, &source, &commit);
+                    n.send(Msg::SkillInstalled(tag, line));
+                });
+                return; // the marks are refreshed when it reports back
             }
         }
         self.skills.refresh_marks(&self.home.clone());
