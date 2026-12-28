@@ -11,7 +11,8 @@ use crate::extras_core::{MCP_PRESETS, SKILL_PRESETS, Scope, TARGETS};
 use crate::gui::app::BrewcatApp;
 use crate::gui::dialogs::{Dialog, Then};
 use crate::gui::extras::{McpIssue, SkillPlan, TargetBar};
-use crate::gui::worker::{self, Msg};
+use crate::gui::msg::{Job, Msg};
+use crate::gui::worker;
 
 type Chosen = (Vec<&'static str>, Scope, Option<PathBuf>);
 
@@ -66,8 +67,7 @@ impl BrewcatApp {
         }
         self.skills.scanning = true;
         self.log(Tag::Info, &format!("\nScanning skills from {spec} …\n"));
-        let n = self.notifier();
-        std::thread::spawn(move || n.send(Msg::Scan(worker::scan_source(&spec))));
+        self.notifier().spawn(Job::Scan, move |n| n.send(Msg::Scan(worker::scan_source(&spec))));
     }
 
     /// "Install selected skills": ask first, with the source, warnings and destinations.

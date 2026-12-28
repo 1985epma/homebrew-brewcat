@@ -1,0 +1,22 @@
+version: 2
+updates:
+  # Rust crates: one pull request a week with every compatible update together (the egui tree moves as a block).
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      rust-dependencies:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  # The actions in .github/workflows are pinned by commit SHA: this keeps the SHA and its version comment current.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      github-actions:
+        patterns: ["*"]

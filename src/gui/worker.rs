@@ -3,99 +3,19 @@
 
 use std::convert::Infallible;
 
-use eframe::egui;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use crate::brewenv;
 use crate::brewrunner::{BrewRunner, Tag};
 use crate::catalog::{Item, Kind, catalog};
 use crate::extras_core as core;
-use crate::gui::extras::SkillJob;
-use crate::gui::state::{BatchResult, Installed, ensure_askpass};
+use crate::gui::msg::{FoundSkill, Msg, Notifier, ScanOk};
+use crate::gui::state::{BatchResult, ensure_askpass};
 use crate::sys;
-
-/// What a worker tells the window.
-#[derive(Debug)]
-pub enum Msg {
-    Log(Tag, String),
-    Installed(Installed),
-    /// The installed list could not be read: the window keeps what it showed and says why.
-    InstalledFailed(String),
-    /// The install plan is ready (`text` is None when it could not be computed: ask the plain question).
-    PlanReady {
-        title: String,
-        text: Option<String>,
-        cmds: Vec<Vec<String>>,
-        fallback: String,
-    },
-    Search {
-        query: String,
-        found: Vec<(Kind, String)>,
-    },
-    Desc {
-        key: String,
-        text: String,
-    },
-    AboutInfo {
-        os: String,
-        brew: String,
-    },
-    Diagnostics(String),
-    BatchDone {
-        result: BatchResult,
-        cancelled: bool,
-    },
-    Scan(Result<ScanOk, String>),
-    /// The skills to copy are vetted (symlinks leaving a folder are already left out and reported in `log`).
-    SkillJobs {
-        jobs: Vec<SkillJob>,
-        log: Vec<(Tag, String)>,
-    },
-    /// One skill was copied (or failed): how it went.
-    SkillInstalled(Tag, String),
-    RosettaDone,
-}
-
-/// Sends messages to the window and wakes it up.
-#[derive(Clone)]
-pub struct Notifier {
-    tx: Sender<Msg>,
-    ctx: egui::Context,
-}
-
-impl Notifier {
-    pub fn new(tx: Sender<Msg>, ctx: egui::Context) -> Notifier {
-        Notifier { tx, ctx }
-    }
-
-    pub fn send(&self, msg: Msg) {
-        let _ = self.tx.send(msg); // the window is gone: nobody to tell
-        self.ctx.request_repaint();
-    }
-
-    pub fn log(&self, tag: Tag, text: impl Into<String>) {
-        self.send(Msg::Log(tag, text.into()));
-    }
-}
 
 fn brew_output(brew: &str, args: &[&str], secs: u64) -> Option<String> {
     sys::run_capture(&brewenv::brew_command(brew, args), &[], Duration::from_secs(secs)).ok().map(|c| c.stdout)
-}
-
-/// `brew list` for formulae and casks. A list that cannot be read (brew fails, times out or cannot start) is an
-/// error, never an empty list: "nothing installed" and "could not tell" must look different to the window.
-pub fn read_installed(brew: &str) -> Result<Installed, String> {
-    let list = |kind: &str| -> Result<std::collections::HashSet<String>, String> {
-        let argv = brewenv::brew_command(brew, &["list", &format!("--{kind}"), "-1"]);
-        match sys::run_capture(&argv, &[], Duration::from_secs(60)) {
-            Ok(c) if c.code == 0 && !c.truncated => Ok(c.stdout.split_whitespace().map(String::from).collect()),
-            Ok(c) => Err(format!("could not read the installed {kind} list (brew exited with {})", c.code)),
-            Err(e) => Err(format!("could not read the installed {kind} list: {e}")),
-        }
-    };
-    Ok(Installed { formula: list("formula")?, cask: list("cask")? })
 }
 
 /// Packages of all of Homebrew whose name has every word of `q` and that are not in the curated catalog.
@@ -206,27 +126,6 @@ pub fn install_rosetta(notifier: &Notifier) {
     notifier.send(Msg::RosettaDone);
 }
 
-/// One skill found by a scan.
-#[derive(Debug, Clone)]
-pub struct FoundSkill {
-    pub folder: PathBuf,
-    pub name: String,
-    pub desc: String,
-}
-
-/// The result of scanning a source for skills.
-#[derive(Debug)]
-pub struct ScanOk {
-    pub spec: String,
-    /// The temporary clone the skills live in (to delete when it is not needed any more).
-    pub tmp: Option<PathBuf>,
-    pub commit: String,
-    /// True when the source was resolved as a GitHub (git) clone. A local folder that merely looks like `owner/repo`
-    /// is not remote, so it is never treated as a trusted source.
-    pub remote: bool,
-    pub skills: Vec<FoundSkill>,
-}
-
 fn scan_in(root: &Path) -> Result<Vec<FoundSkill>, String> {
     let found = core::scan_skills(root, 4).map_err(|e| e.to_string())?;
     found
@@ -296,6 +195,7 @@ fn clone_and_scan(url: &str, branch: Option<&str>, sub: &str, tmp: &Path) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::mpsc;
 
@@ -317,24 +217,6 @@ mod tests {
 
     fn v(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn installed_lists_are_read_per_kind() {
-        let dir = tempfile::tempdir().unwrap();
-        let brew = fake_brew(dir.path(), "list) case \"$2\" in --formula) printf 'git\\njq\\n' ;; *) printf 'iterm2\\n' ;; esac ;;");
-        let got = read_installed(&brew).unwrap();
-        assert_eq!(got.formula.len(), 2);
-        assert!(got.formula.contains("git") && got.cask.contains("iterm2"));
-        assert!(read_installed("/no/such/brew").unwrap_err().contains("could not read the installed formula list"));
-        // brew starts but fails: that is an error too, not "nothing installed"
-        let failing = tempfile::tempdir().unwrap();
-        let bad = fake_brew(failing.path(), "list) exit 1 ;;");
-        assert!(read_installed(&bad).unwrap_err().contains("exited with 1"));
-        // a clean, empty answer is a real "nothing installed"
-        let empty = tempfile::tempdir().unwrap();
-        let none = fake_brew(empty.path(), "list) ;;");
-        assert_eq!(read_installed(&none), Ok(Installed::default()));
     }
 
     #[test]
