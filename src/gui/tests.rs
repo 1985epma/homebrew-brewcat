@@ -14,8 +14,8 @@ use crate::extras_core::Scope;
 use crate::gui::app::{BrewcatApp, Options, Tab};
 use crate::gui::dialogs::{Answer, Dialog, Then};
 use crate::gui::extras::McpForm;
+use crate::gui::msg::{FoundSkill, Job, Msg, ScanOk};
 use crate::gui::state::{CART, KITS, Obj, PROFILES, welcome_flag};
-use crate::gui::worker::{FoundSkill, Msg, ScanOk};
 
 fn app_in(dir: &Path, brew: Option<String>) -> BrewcatApp {
     BrewcatApp::new(
@@ -1092,8 +1092,9 @@ fn escape_clears_the_search() {
 }
 
 // ───────────────────────── phase 2 of the redesign: filter, sort, counts, row menu, banner, toast ─────────────────────────
+use crate::brewenv::Installed;
 use crate::gui::app::RowAction;
-use crate::gui::state::{ALL, Installed, SortKey, StatusFilter};
+use crate::gui::state::{ALL, SortKey, StatusFilter};
 
 /// An app that has two known packages installed (a formula and a cask of the catalog). Casks exist only on macOS,
 /// so the platform is fixed to mac whatever the machine running the tests is.
@@ -1407,4 +1408,58 @@ fn f1_opens_the_guide() {
     assert!(!app.show_help);
     key_frame(&ctx, &mut app, egui::Key::F1, egui::Modifiers::NONE, None);
     assert!(app.show_help);
+}
+
+// ───────────────────────── a worker that panics ─────────────────────────
+
+#[test]
+fn a_worker_that_panics_clears_what_it_had_marked_as_in_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path(), None);
+    let fail = |app: &BrewcatApp, job: Job| app.notifier().spawn(job, |_| panic!("boom"));
+
+    app.skills.scanning = true;
+    fail(&app, Job::Scan);
+    pump(&mut app, |a| !a.skills.scanning);
+    assert!(app.log_text().contains("✗ Internal error while scanning for skills: boom"), "{}", app.log_text());
+
+    app.skills.busy = true;
+    app.skills.jobs.push_back(crate::gui::msg::SkillJob { folder: "a".into(), dest: "b".into(), replace_ok: false });
+    fail(&app, Job::SkillCopy);
+    pump(&mut app, |a| !a.skills.busy);
+    assert!(app.skills.jobs.is_empty(), "the rest of the queue is dropped");
+
+    app.skills.busy = true;
+    fail(&app, Job::SkillCheck);
+    pump(&mut app, |a| !a.skills.busy);
+
+    app.planning = true;
+    app.set_status("Checking what will change…");
+    fail(&app, Job::Plan);
+    pump(&mut app, |a| !a.planning);
+    assert!(app.status.is_empty());
+
+    app.busy = true;
+    fail(&app, Job::Batch);
+    pump(&mut app, |a| !a.busy);
+
+    app.loading_installed = true;
+    fail(&app, Job::ReadInstalled);
+    pump(&mut app, |a| !a.loading_installed);
+    assert!(app.installed_error.as_deref().is_some_and(|e| e.contains("internal error while reading the installed list")));
+
+    fail(&app, Job::About);
+    pump(&mut app, |a| a.about_os == "unknown");
+    assert!(app.toast.as_ref().is_some_and(|t| !t.ok), "the failure is also shown, not only logged");
+}
+
+#[test]
+fn a_worker_that_finishes_normally_reports_nothing_extra() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path(), None);
+    app.notifier().spawn(Job::Diagnostics, |n| n.log(Tag::Info, "all good\n"));
+    pump(&mut app, |a| a.log_text().contains("all good"));
+    std::thread::sleep(Duration::from_millis(50));
+    app.drain();
+    assert!(!app.log_text().contains("Internal error"));
 }

@@ -1,0 +1,43 @@
+# cargo-deny: checks the dependency tree for known vulnerabilities, yanked crates, licenses we cannot ship and
+# sources we did not choose. Run it with `cargo deny check` (CI does it weekly and on every change to a manifest).
+
+[advisories]
+version = 2
+# A yanked crate was pulled by its author because it is broken or unsafe: update it (`cargo update -p <crate>`).
+yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5.x is pinned by accesskit_unix and atspi (egui's accessibility layer), so it cannot be updated from here. It is in the Linux build only (not in the macOS tree) and only means the accessibility bridge can lose its D-Bus connection; nothing in brewcat talks D-Bus itself. Remove this line when egui moves to a fixed zbus." },
+]
+
+[licenses]
+version = 2
+# Everything the tree uses today. An `OR` expression only needs one of its sides here (self_cell is
+# "Apache-2.0 OR GPL-2.0-only", r-efi adds LGPL): no copyleft licence is listed on purpose.
+# OFL-1.1 and Ubuntu-font-1.0 come from epaint_default_fonts (the fonts compiled into the window); they are
+# combined with AND, so both are needed.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+    "0BSD",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+]
+
+[bans]
+# egui, winit and their platform crates pull several versions of the same crate. That is not ours to fix.
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

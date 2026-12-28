@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 
 use crate::brewrunner::Tag;
 use crate::extras_core::{self as core, MCP_PRESETS, Scope, TARGETS, TRUSTED_SOURCES};
-use crate::gui::worker::{FoundSkill, ScanOk};
+use crate::gui::msg::{FoundSkill, ScanOk, SkillJob};
 use crate::sys;
 
 /// Where to install: which tools, user or project scope, and the project folder.
@@ -80,15 +80,6 @@ pub struct SkillRow {
     pub checked: bool,
     /// "C K V" marks: where it is installed already for the chosen scope.
     pub marks: String,
-}
-
-/// One copy of a skill into one tool's folder.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SkillJob {
-    pub folder: PathBuf,
-    pub dest: PathBuf,
-    /// The user agreed to replace what is at `dest`.
-    pub replace_ok: bool,
 }
 
 /// What the user confirmed: which skills, into which tools.

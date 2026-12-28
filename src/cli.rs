@@ -16,6 +16,7 @@ use clap::builder::PossibleValuesParser;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde::Serialize;
 
+use crate::brewenv::{Installed, ListError};
 use crate::catalog::{self, Item, Kind, Kit, catalog};
 use crate::help_text::{VERSION, help};
 use crate::{brewenv, doctor, launcher, plan, sys};
@@ -172,52 +173,17 @@ fn usage_error(e: &clap::Error) -> i32 {
 
 // ───────────────────────── catalog commands (no window) ─────────────────────────
 
-/// Which packages brew reports as installed.
-struct Installed {
-    formula: HashSet<String>,
-    cask: HashSet<String>,
-}
-
-impl Installed {
-    fn has(&self, i: &Item) -> bool {
-        match i.kind {
-            Kind::Formula => &self.formula,
-            Kind::Cask => &self.cask,
-        }
-        .contains(&i.name)
-    }
-}
-
-/// Why the installed list is not available.
-#[derive(Debug, PartialEq, Eq)]
-enum ListError {
-    /// Homebrew is not installed.
-    NoBrew,
-    /// brew is there but `brew list` failed or timed out: the list is unknown, not empty.
-    Unreadable,
-}
-
-impl ListError {
-    fn message(&self) -> &'static str {
-        match self {
-            ListError::NoBrew => "brew not found, cannot tell what is installed",
-            ListError::Unreadable => "could not read the installed list from brew (brew list failed or timed out)",
-        }
+/// The message for a failed installed-list read, as the command line prints it.
+fn list_error_message(e: &ListError) -> String {
+    match e {
+        ListError::NoBrew => e.to_string(),
+        ListError::Unreadable { .. } => "could not read the installed list from brew (brew list failed or timed out)".to_string(),
     }
 }
 
 /// What brew says is installed. A failed `brew list` is an error, never an empty list.
 fn installed() -> Result<Installed, ListError> {
-    let brew = brewenv::find_brew().ok_or(ListError::NoBrew)?;
-    let list = |kind: &str| -> Option<HashSet<String>> {
-        let argv = brewenv::brew_command(&brew, &["list", &format!("--{kind}"), "-1"]);
-        let out = sys::run_capture(&argv, &[], Duration::from_secs(60)).ok().filter(|c| c.code == 0 && !c.truncated)?; // a cut list would read as "not installed"
-        Some(out.stdout.split_whitespace().map(String::from).collect())
-    };
-    match (list("formula"), list("cask")) {
-        (Some(formula), Some(cask)) => Ok(Installed { formula, cask }),
-        _ => Err(ListError::Unreadable),
-    }
+    brewenv::read_installed_here()
 }
 
 /// [`installed`] for output that only decorates rows: without brew there is simply no mark; when brew is there
@@ -227,7 +193,7 @@ fn installed_for_marks() -> Option<Installed> {
         Ok(inst) => Some(inst),
         Err(ListError::NoBrew) => None,
         Err(e) => {
-            eprintln!("brewcat: warning: {}; showing no installed marks", e.message());
+            eprintln!("brewcat: warning: {}; showing no installed marks", list_error_message(&e));
             None
         }
     }
@@ -265,7 +231,7 @@ fn print_items(items: &[&Item], installed: Option<&Installed>, as_json: bool) {
                 description: &i.desc,
                 profiles: &i.profiles,
                 platforms: &i.platforms,
-                installed: installed.map(|inst| inst.has(i)),
+                installed: installed.map(|inst| inst.has(i.kind, &i.name)),
             })
             .collect();
         println!("{}", serde_json::to_string_pretty(&rows).unwrap_or_default());
@@ -276,7 +242,7 @@ fn print_items(items: &[&Item], installed: Option<&Installed>, as_json: bool) {
     let cat_w = items.iter().map(|i| i.category.chars().count()).max().unwrap_or(8).min(26);
     for i in items {
         let mark = match installed {
-            Some(inst) if inst.has(i) => "✓",
+            Some(inst) if inst.has(i.kind, &i.name) => "✓",
             _ => " ",
         };
         let category: String = i.category.chars().take(cat_w).collect();
@@ -299,13 +265,13 @@ fn select(
     category: Option<&str>,
     installed_only: bool,
     not_installed_only: bool,
-) -> Result<(Vec<&'static Item>, Option<Installed>), &'static str> {
+) -> Result<(Vec<&'static Item>, Option<Installed>), String> {
     let profile = f.profile.as_deref().and_then(catalog::profile_for_slug);
     let items = catalog().find_items(query, profile, Some(&f.platform), category);
     if installed_only || not_installed_only {
         // A filter on "installed" must never be answered from a guess.
-        let inst = installed().map_err(|e| e.message())?;
-        let items = items.into_iter().filter(|i| inst.has(i) == installed_only).collect();
+        let inst = installed().map_err(|e| list_error_message(&e))?;
+        let items = items.into_iter().filter(|i| inst.has(i.kind, &i.name) == installed_only).collect();
         return Ok((items, Some(inst)));
     }
     Ok((items, installed_for_marks()))

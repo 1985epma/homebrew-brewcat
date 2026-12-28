@@ -1,8 +1,12 @@
 //! Homebrew and hardware detection shared by the window and the command line.
 
+use std::collections::HashSet;
+use std::fmt;
 use std::path::Path;
 use std::sync::OnceLock;
+use std::time::Duration;
 
+use crate::catalog::Kind;
 use crate::sys;
 
 /// Where brew lives when it is not on `$PATH` (the Finder gives apps a minimal `$PATH`).
@@ -109,10 +113,76 @@ fn worse_code(current: i32, new: i32) -> i32 {
     if current != 0 { current } else { new }
 }
 
+// ───────────────────────── what is installed ─────────────────────────
+
+/// What `brew list` says is installed. The window and the command line read it the same way.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Installed {
+    pub formula: HashSet<String>,
+    pub cask: HashSet<String>,
+}
+
+impl Installed {
+    pub fn has(&self, kind: Kind, name: &str) -> bool {
+        match kind {
+            Kind::Formula => self.formula.contains(name),
+            Kind::Cask => self.cask.contains(name),
+        }
+    }
+}
+
+/// Why the installed list is not available.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ListError {
+    /// Homebrew is not installed.
+    NoBrew,
+    /// brew is there but `brew list` failed, timed out or printed too much: the list is unknown, not empty.
+    Unreadable { kind: &'static str, why: String },
+}
+
+impl fmt::Display for ListError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ListError::NoBrew => f.write_str("brew not found, cannot tell what is installed"),
+            ListError::Unreadable { kind, why } => write!(f, "could not read the installed {kind} list ({why})"),
+        }
+    }
+}
+
+/// `brew list` for formulae and casks. A list that cannot be read (brew fails, times out, cannot start or prints
+/// more than we keep) is an error, never an empty list: "nothing installed" and "could not tell" must look
+/// different to the window and to the command line.
+pub fn read_installed(brew: &str) -> Result<Installed, ListError> {
+    let list = |kind: &'static str| -> Result<HashSet<String>, ListError> {
+        let unreadable = |why: String| ListError::Unreadable { kind, why };
+        let argv = brew_command(brew, &["list", &format!("--{kind}"), "-1"]);
+        match sys::run_capture(&argv, &[], Duration::from_secs(60)) {
+            Ok(c) if c.truncated => Err(unreadable("the list is too long to read".to_string())),
+            Ok(c) if c.code == 0 => Ok(c.stdout.split_whitespace().map(String::from).collect()),
+            Ok(c) => Err(unreadable(format!("brew exited with {}", c.code))),
+            Err(e) => Err(unreadable(e.to_string())),
+        }
+    };
+    Ok(Installed { formula: list("formula")?, cask: list("cask")? })
+}
+
+/// [`read_installed`] with the brew that [`find_brew`] finds.
+pub fn read_installed_here() -> Result<Installed, ListError> {
+    read_installed(&find_brew().ok_or(ListError::NoBrew)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::convert::Infallible;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn fake_brew(dir: &Path, body: &str) -> String {
+        let script = dir.join("brew");
+        std::fs::write(&script, format!("#!/bin/sh\ncase \"$1\" in\n{body}\nesac\nexit 0\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script.to_string_lossy().into_owned()
+    }
 
     fn v(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| s.to_string()).collect()
@@ -289,5 +359,30 @@ mod tests {
     fn empty_arguments_do_not_panic() {
         let mut r = Runner::new(&[], None);
         assert_eq!(install_with_retry(|a| r.run(a), &[], || {}), Ok(0));
+    }
+
+    #[test]
+    fn installed_lists_are_read_per_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let brew = fake_brew(dir.path(), "list) case \"$2\" in --formula) printf 'git\\njq\\n' ;; *) printf 'iterm2\\n' ;; esac ;;");
+        let got = read_installed(&brew).unwrap();
+        assert_eq!(got.formula.len(), 2);
+        assert!(got.has(Kind::Formula, "git") && got.has(Kind::Cask, "iterm2") && !got.has(Kind::Cask, "git"));
+        // brew cannot even start: an error, not "nothing installed"
+        let err = read_installed("/no/such/brew").unwrap_err();
+        assert!(err.to_string().contains("could not read the installed formula list"), "{err}");
+        // brew starts but fails: that is an error too
+        let failing = tempfile::tempdir().unwrap();
+        let bad = fake_brew(failing.path(), "list) exit 1 ;;");
+        assert!(read_installed(&bad).unwrap_err().to_string().contains("exited with 1"));
+        // a clean, empty answer is a real "nothing installed"
+        let empty = tempfile::tempdir().unwrap();
+        let none = fake_brew(empty.path(), "list) ;;");
+        assert_eq!(read_installed(&none), Ok(Installed::default()));
+    }
+
+    #[test]
+    fn a_missing_brew_is_its_own_error() {
+        assert_eq!(ListError::NoBrew.to_string(), "brew not found, cannot tell what is installed");
     }
 }

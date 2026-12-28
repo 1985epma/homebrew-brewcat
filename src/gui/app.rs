@@ -15,12 +15,13 @@ use crate::brewrunner::{BrewRunner, Tag};
 use crate::catalog::Item;
 use crate::gui::dialogs::{self, Answer, Dialog, Then};
 use crate::gui::extras::{McpState, SkillPlan, SkillsState};
+use crate::gui::msg::{Job, Msg, Notifier};
 use crate::gui::state::{
     ALL, CloseAction, Empty, InstallOutcome, InstallRequest, KITS, Model, Obj, PROFILES, PackagesLayout, Row, SEARCH, SortKey,
     StatusFilter, batch_summary, brew_line, claim_welcome, close_action, page_url, rosetta_flag, rosetta_present, rosetta_wanted, system,
 };
 use crate::gui::theme;
-use crate::gui::worker::{self, Msg, Notifier};
+use crate::gui::worker;
 use crate::guide;
 use crate::help_text::VERSION;
 use crate::{catalog, doctor, launcher, logo, sys};
@@ -333,6 +334,35 @@ impl BrewcatApp {
                 self.pump_skill_jobs();
             }
             Msg::RosettaDone => self.finish(),
+            Msg::WorkerFailed { job, why } => self.worker_failed(job, &why),
+        }
+    }
+
+    /// A worker thread panicked. Say so, and clear what it had marked as "in progress": its normal reply, the one
+    /// that clears those flags, will never come.
+    fn worker_failed(&mut self, job: Job, why: &str) {
+        let what = job.what();
+        self.log(Tag::Err, &format!("✗ Internal error while {what}: {why}\n"));
+        self.toast(format!("Internal error while {what}"), false);
+        match job {
+            Job::ReadInstalled => self.handle(Msg::InstalledFailed(format!("internal error while {what}"))),
+            Job::Plan => {
+                self.planning = false;
+                self.set_status("");
+            }
+            Job::Batch | Job::Rosetta => self.finish(),
+            Job::Scan => self.skills.scanning = false,
+            Job::SkillCheck | Job::SkillCopy => {
+                self.skills.busy = false;
+                self.skills.jobs.clear(); // the rest of the queue is not trusted after a failure
+                self.set_status("");
+                self.skills.refresh_marks(&self.home.clone());
+            }
+            Job::About => {
+                self.about_os = "unknown".to_string();
+                self.about_brew = "unknown".to_string();
+            }
+            Job::Search | Job::Describe | Job::Diagnostics => {}
         }
     }
 
@@ -349,11 +379,10 @@ impl BrewcatApp {
             return;
         };
         self.loading_installed = true;
-        let n = self.notifier();
-        std::thread::spawn(move || {
-            n.send(match worker::read_installed(&brew) {
+        self.notifier().spawn(Job::ReadInstalled, move |n| {
+            n.send(match brewenv::read_installed(&brew) {
                 Ok(installed) => Msg::Installed(installed),
-                Err(why) => Msg::InstalledFailed(why),
+                Err(why) => Msg::InstalledFailed(why.to_string()),
             })
         });
     }
@@ -386,8 +415,7 @@ impl BrewcatApp {
 
     fn start_remote_search(&mut self) {
         let (Some(brew), q) = (self.brew.clone(), self.model.search.trim().to_string()) else { return };
-        let n = self.notifier();
-        std::thread::spawn(move || {
+        self.notifier().spawn(Job::Search, move |n| {
             let found = worker::remote_search(&brew, &q);
             n.send(Msg::Search { query: q, found });
         });
@@ -401,8 +429,7 @@ impl BrewcatApp {
         }
         self.model.extra_desc.insert(item.key(), String::new()); // asked once
         let Some(brew) = self.brew.clone() else { return };
-        let n = self.notifier();
-        std::thread::spawn(move || n.send(Msg::Desc { key: item.key(), text: worker::fetch_desc(&brew, &item) }));
+        self.notifier().spawn(Job::Describe, move |n| n.send(Msg::Desc { key: item.key(), text: worker::fetch_desc(&brew, &item) }));
     }
 
     // ───────────────────────── installing ─────────────────────────
@@ -466,8 +493,9 @@ impl BrewcatApp {
         };
         self.planning = true;
         self.set_status("Checking what will change…");
-        let (n, plan_fn) = (self.notifier(), self.plan_fn.clone());
-        std::thread::spawn(move || {
+        let plan_fn = self.plan_fn.clone();
+        self.notifier().spawn(Job::Plan, move |n| {
+            // a plan that panics only loses its preview: the plain question is asked instead
             let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| plan_fn(&brew, &items))).ok();
             n.send(Msg::PlanReady { title, text, cmds, fallback });
         });
@@ -501,9 +529,9 @@ impl BrewcatApp {
         self.failed_cmds.clear();
         self.set_status("Running brew…");
         self.runner.reset();
-        let (runner, cfg, n) = (self.runner.clone(), self.cfg_dir.clone(), self.notifier());
-        std::thread::spawn(move || {
-            let (result, cancelled) = worker::run_batch(&runner, &brew, &cfg, &cmds, &n);
+        let (runner, cfg) = (self.runner.clone(), self.cfg_dir.clone());
+        self.notifier().spawn(Job::Batch, move |n| {
+            let (result, cancelled) = worker::run_batch(&runner, &brew, &cfg, &cmds, n);
             n.send(Msg::BatchDone { result, cancelled });
         });
     }
@@ -577,8 +605,8 @@ impl BrewcatApp {
         }
         self.skills.busy = true;
         self.set_status("Checking skills…");
-        let (plan, home, n) = (plan.clone(), self.home.clone(), self.notifier());
-        std::thread::spawn(move || {
+        let (plan, home) = (plan.clone(), self.home.clone());
+        self.notifier().spawn(Job::SkillCheck, move |n| {
             let (jobs, log) = SkillsState::build_jobs(&plan, &home);
             n.send(Msg::SkillJobs { jobs, log });
         });
@@ -601,8 +629,8 @@ impl BrewcatApp {
                 self.skills.jobs.pop_front();
                 self.skills.busy = true;
                 self.set_status("Installing skills…");
-                let (source, commit, n) = (self.skills.scanned_spec.clone(), self.skills.scanned_commit.clone(), self.notifier());
-                std::thread::spawn(move || {
+                let (source, commit) = (self.skills.scanned_spec.clone(), self.skills.scanned_commit.clone());
+                self.notifier().spawn(Job::SkillCopy, move |n| {
                     let (tag, line) = SkillsState::install_job(&job, &source, &commit);
                     n.send(Msg::SkillInstalled(tag, line));
                 });
@@ -649,8 +677,7 @@ impl BrewcatApp {
         self.log(Tag::Cmd, "\n$ softwareupdate --install-rosetta --agree-to-license  (administrator)\n");
         self.busy = true;
         self.log_open = true;
-        let n = self.notifier();
-        std::thread::spawn(move || worker::install_rosetta(&n));
+        self.notifier().spawn(Job::Rosetta, worker::install_rosetta);
     }
 
     // ───────────────────────── help, about, diagnostics ─────────────────────────
@@ -658,13 +685,13 @@ impl BrewcatApp {
         self.show_about = true;
         self.about_os = "checking…".to_string();
         self.about_brew = "checking…".to_string();
-        let (brew, n) = (self.brew.clone(), self.notifier());
-        std::thread::spawn(move || n.send(Msg::AboutInfo { os: sys::os_description(), brew: worker::brew_version(brew.as_deref()) }));
+        let brew = self.brew.clone();
+        self.notifier()
+            .spawn(Job::About, move |n| n.send(Msg::AboutInfo { os: sys::os_description(), brew: worker::brew_version(brew.as_deref()) }));
     }
 
     pub fn copy_diagnostics(&mut self) {
-        let n = self.notifier();
-        std::thread::spawn(move || n.send(Msg::Diagnostics(doctor::diagnostic_report())));
+        self.notifier().spawn(Job::Diagnostics, move |n| n.send(Msg::Diagnostics(doctor::diagnostic_report())));
     }
 
     // ───────────────────────── frame ─────────────────────────

@@ -10,6 +10,7 @@
 pub mod app;
 pub mod dialogs;
 pub mod extras;
+pub mod msg;
 pub mod state;
 pub mod tabs;
 pub mod theme;

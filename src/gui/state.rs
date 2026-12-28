@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use crate::brewenv;
+use crate::brewenv::{self, Installed};
 use crate::catalog::{self, Item, Kind, Kit, catalog};
 use crate::sys;
 
@@ -44,22 +44,6 @@ pub const PROFILES: [(&str, Option<&str>); 14] = [
 /// The platform of this machine, as the catalog names it.
 pub fn system() -> &'static str {
     if sys::is_mac() { catalog::MAC } else { catalog::LINUX }
-}
-
-/// What `brew list` says is installed.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Installed {
-    pub formula: HashSet<String>,
-    pub cask: HashSet<String>,
-}
-
-impl Installed {
-    pub fn has(&self, kind: Kind, name: &str) -> bool {
-        match kind {
-            Kind::Formula => self.formula.contains(name),
-            Kind::Cask => self.cask.contains(name),
-        }
-    }
 }
 
 /// A row of the table: a package or a kit.
