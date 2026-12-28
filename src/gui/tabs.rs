@@ -93,7 +93,7 @@ impl BrewcatApp {
     }
 
     pub fn skills_tab(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Source (GitHub repo/URL or local folder):");
             ui.add(egui::TextEdit::singleline(&mut self.skills.source).desired_width(380.0));
             egui::ComboBox::from_id_salt("skill-presets").selected_text("presets").show_ui(ui, |ui| {
@@ -146,6 +146,7 @@ impl BrewcatApp {
             self.skills.refresh_marks(&self.home.clone());
         }
 
+        let none_yet = self.skills.rows.is_empty() && !self.skills.scanning;
         let rows = &mut self.skills.rows;
         TableBuilder::new(ui)
             .id_salt("skills")
@@ -175,6 +176,10 @@ impl BrewcatApp {
                     });
                 });
             });
+        if none_yet {
+            ui.add_space(12.0);
+            ui.label(RichText::new("Pick a source above, a GitHub repo or a folder, and press Scan to list its skills.").weak());
+        }
     }
 
     // ───────────────────────── MCP ─────────────────────────
@@ -203,6 +208,11 @@ impl BrewcatApp {
     }
 
     pub fn mcp_tab(&mut self, ui: &mut egui::Ui) {
+        // Scrolls, so that nothing is out of reach in a window as small as the smallest one allowed.
+        egui::ScrollArea::vertical().id_salt("mcp-tab").auto_shrink([false, false]).show(ui, |ui| self.mcp_body(ui));
+    }
+
+    fn mcp_body(&mut self, ui: &mut egui::Ui) {
         let mut picked: Option<usize> = None;
         let selected = self.mcp.selected;
         {

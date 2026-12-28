@@ -940,7 +940,7 @@ fn clicking_anywhere_on_a_row_selects_it_also_on_the_text() {
     let (mut hits, mut total) = (0, 0);
     let mut missed: Vec<(f32, f32)> = Vec::new();
     for y in (165..545).step_by(7) {
-        for x in (225..800).step_by(23) {
+        for x in (231..800).step_by(23) {
             app.model.selected = None;
             pointer.click(&mut app, x as f32, y as f32);
             total += 1;
@@ -1317,12 +1317,25 @@ fn every_empty_state_and_every_width_draws() {
 
 #[test]
 fn narrow_windows_drop_the_side_panels_in_order() {
-    let wide = PackagesLayout::for_width(1100.0);
+    let wide = PackagesLayout::for_width(1200.0);
     assert!(wide.side_categories && wide.details);
-    let medium = PackagesLayout::for_width(800.0);
+    let medium = PackagesLayout::for_width(1000.0);
     assert!(!medium.side_categories && medium.details, "the category list becomes a drop-down first");
-    let narrow = PackagesLayout::for_width(640.0);
+    let narrow = PackagesLayout::for_width(800.0);
     assert!(!narrow.side_categories && !narrow.details, "then the details panel goes");
+}
+
+#[test]
+fn a_side_panel_is_only_shown_when_the_table_still_fits_next_to_it() {
+    use crate::gui::state::room;
+    for width in (700..1500).step_by(10).map(|w| w as f32) {
+        let layout = PackagesLayout::for_width(width);
+        let beside = if layout.details { room::DETAILS } else { 0.0 } + if layout.side_categories { room::CATEGORIES } else { 0.0 };
+        assert!(width - beside >= room::TABLE, "{width} px: the table gets {} px, it needs {}", width - beside, room::TABLE);
+        assert!(!layout.side_categories || layout.details, "{width} px: the category list never stays without the details panel");
+    }
+    let default_window = PackagesLayout::for_width(1180.0 - 32.0);
+    assert!(default_window.side_categories && default_window.details, "the window opens with everything in it");
 }
 
 #[test]

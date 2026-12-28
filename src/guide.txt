@@ -12,9 +12,9 @@ brewcat is a visual catalog of Homebrew packages, AI skills and MCP servers. You
 ## The window at a glance
 - Top bar: the version, the search box (⌘K), this guide (? Help, or F1) and the ⋯ menu (Refresh status, brew update, About).
 - Tabs: Packages, Skills and MCP.
-- Left: the categories, each with a count. Under about 880 px wide this becomes a drop-down.
+- Left: the categories, each with a count. Under about 1130 px wide this becomes a drop-down.
 - Centre: the table of packages. Click a column title to sort.
-- Right: details and actions for the selected row. Under about 700 px wide it is hidden; the ⋯ menu at the end of each row has the same actions.
+- Right: details and actions for the selected row. Under about 920 px wide it is hidden; the ⋯ menu at the end of each row has the same actions.
 - Bottom: the status line, Copy log, Retry failed and ▸ Log (the command output).
 
 ## Before you start

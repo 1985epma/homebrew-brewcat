@@ -32,6 +32,9 @@ pub type PlanFn = Arc<dyn Fn(&str, &[Item]) -> String + Send + Sync>;
 /// Lines kept in the log. Older ones are dropped, so a long session cannot grow the window's memory without end.
 pub const MAX_LOG_LINES: usize = 20_000;
 
+/// What the right end of the top bar takes (status text, Help, ⋯), in points: the search box leaves this much free.
+const TOP_BAR_RIGHT: f32 = 290.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Packages,
@@ -861,7 +864,9 @@ impl BrewcatApp {
             ui.label(RichText::new("brewcat").size(20.0).strong());
             ui.label(RichText::new(format!("v{VERSION}")).color(p.weak));
             if self.tab == Tab::Packages {
-                let width = 380.0_f32.min((total * 0.4).max(200.0));
+                // Centred, but never into the status, Help and ⋯ on the right (the longest status is "brew NOT found · Linux").
+                let room = total - ui.min_rect().width() - 12.0 - TOP_BAR_RIGHT;
+                let width = 380.0_f32.min((total * 0.4).max(200.0)).min(room.max(120.0));
                 let before = (total - width) / 2.0 - ui.min_rect().width();
                 ui.add_space(before.max(12.0));
                 let hint = format!("Search {} packages…   {}", catalog::catalog().items.len(), if sys::is_mac() { "⌘K" } else { "Ctrl+K" });
@@ -1194,9 +1199,9 @@ impl BrewcatApp {
                 .resizable(true)
                 .sense(Sense::click())
                 .column(Column::exact(34.0))
-                .column(Column::initial(170.0).at_least(80.0).clip(true))
-                .column(Column::initial(76.0).at_least(56.0).clip(true))
-                .column(Column::initial(150.0).at_least(60.0).clip(true))
+                .column(Column::initial(160.0).at_least(80.0).clip(true))
+                .column(Column::initial(72.0).at_least(56.0).clip(true))
+                .column(Column::initial(140.0).at_least(60.0).clip(true))
                 .column(Column::remainder().at_least(120.0).clip(true))
                 .column(Column::exact(30.0))
                 .header(24.0, |mut header| {
