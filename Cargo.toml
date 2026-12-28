@@ -25,7 +25,7 @@ libc = "0.2"
 ctrlc = "3"
 terminal_size = "0.4"
 eframe = { version = "0.37", optional = true }
-egui_extras = { version = "0.37", optional = true }
+egui_extras = { version = "0.38", optional = true }
 rfd = { version = "0.18", optional = true }
 
 [dev-dependencies]
