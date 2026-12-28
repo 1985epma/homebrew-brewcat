@@ -107,7 +107,6 @@ fn visuals(p: Palette, base: Visuals) -> Visuals {
     v.extreme_bg_color = p.panel;
     v.text_edit_bg_color = Some(p.panel);
     v.faint_bg_color = p.hover;
-    v.code_bg_color = p.hover;
     v.hyperlink_color = p.accent;
     v.error_fg_color = p.danger;
     v.selection.bg_fill = p.accent_soft;
