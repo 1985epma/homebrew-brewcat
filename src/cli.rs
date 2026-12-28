@@ -211,7 +211,7 @@ fn installed() -> Result<Installed, ListError> {
     let brew = brewenv::find_brew().ok_or(ListError::NoBrew)?;
     let list = |kind: &str| -> Option<HashSet<String>> {
         let argv = brewenv::brew_command(&brew, &["list", &format!("--{kind}"), "-1"]);
-        let out = sys::run_capture(&argv, &[], Duration::from_secs(60)).ok().filter(|c| c.code == 0)?;
+        let out = sys::run_capture(&argv, &[], Duration::from_secs(60)).ok().filter(|c| c.code == 0 && !c.truncated)?; // a cut list would read as "not installed"
         Some(out.stdout.split_whitespace().map(String::from).collect())
     };
     match (list("formula"), list("cask")) {

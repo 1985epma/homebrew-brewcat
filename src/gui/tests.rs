@@ -154,7 +154,7 @@ fn install_confirmation_shows_the_plan_and_runs_on_accept() {
     assert_eq!(real_installs(dir.path()).len(), 1);
     let n = app.model.kit_items(&kit).len();
     assert_eq!(app.status, format!("✓ {n} packages installed successfully."));
-    assert!(app.log_text.contains("$ brew install") && app.log_text.contains("→ exit code 0"));
+    assert!(app.log_text().contains("$ brew install") && app.log_text().contains("→ exit code 0"));
 }
 
 #[test]
@@ -236,7 +236,7 @@ fn a_kit_that_is_installed_already_only_writes_to_the_log() {
         app.model.installed.cask.insert(item.name);
     }
     app.install_selected();
-    assert!(app.dialogs.is_empty() && app.log_text.contains("already installed"));
+    assert!(app.dialogs.is_empty() && app.log_text().contains("already installed"));
 }
 
 #[test]
@@ -264,7 +264,7 @@ fn a_failed_batch_enables_retry_and_retry_reruns_only_the_failed() {
     pump(&mut app, |a| !a.busy);
     assert_eq!(app.failed_cmds, [v(&["install", "bad"])]);
     assert!(app.status.contains("1 package failed") && app.status.contains("bad"), "{}", app.status);
-    assert!(app.log_text.contains("Retry failed"));
+    assert!(app.log_text().contains("Retry failed"));
 
     // Retry goes through the same confirmation (the plan is unavailable here) and runs only "bad".
     app.plan_fn = no_panic_plan();
@@ -323,13 +323,13 @@ fn a_stopped_run_is_not_a_failure_to_retry() {
     let brew = fake_brew(dir.path(), "install) echo started; sleep 30 ;;");
     let mut app = app_in(dir.path(), Some(brew));
     app.run_brew(vec![v(&["install", "x"])]);
-    pump(&mut app, |a| a.log_text.contains("started"));
+    pump(&mut app, |a| a.log_text().contains("started"));
     assert!(app.busy && app.runner.running());
     app.runner.terminate();
     pump(&mut app, |a| !a.busy);
     assert_eq!(app.status, "Stopped.");
     assert!(app.failed_cmds.is_empty());
-    assert!(app.log_text.contains("Stopped before finishing"));
+    assert!(app.log_text().contains("Stopped before finishing"));
 }
 
 #[test]
@@ -387,7 +387,7 @@ fn closing_during_an_install_stops_the_brew_child() {
     let brew = fake_brew(dir.path(), "update) echo started; sleep 60 ;;");
     let mut app = app_in(dir.path(), Some(brew));
     app.run_brew(vec![v(&["update"])]);
-    pump(&mut app, |a| a.runner.running() && a.log_text.contains("started"));
+    pump(&mut app, |a| a.runner.running() && a.log_text().contains("started"));
     assert!(app.busy);
     app.shutdown();
     assert!(!app.runner.running());
@@ -413,7 +413,7 @@ fn the_log_keeps_tags_and_lines() {
     app.log(Tag::Out, "a\nb\n");
     let lines: Vec<(Tag, &str)> = app.log_lines.iter().map(|(t, l)| (*t, l.as_str())).collect();
     assert_eq!(lines, [(Tag::Cmd, ""), (Tag::Cmd, "$ brew update"), (Tag::Out, "a"), (Tag::Out, "b")]);
-    assert_eq!(app.log_text, "\n$ brew update\na\nb\n");
+    assert_eq!(app.log_text(), "\n$ brew update\na\nb\n");
 }
 
 #[test]
@@ -443,7 +443,7 @@ fn a_brewfile_is_written_for_the_list() {
     let path = dir.path().join("Brewfile");
     app.write_brewfile(&path, &items);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "cask \"obs\"\nbrew \"jq\"\n");
-    assert!(app.log_text.contains("Brewfile saved to") && app.log_text.contains("brew bundle --file="));
+    assert!(app.log_text().contains("Brewfile saved to") && app.log_text().contains("brew bundle --file="));
     app.write_brewfile(&dir.path().join("no/such/dir/Brewfile"), &items);
     assert!(matches!(app.dialogs.front(), Some(Dialog::Error { .. })));
 }
@@ -468,7 +468,7 @@ fn rosetta_is_asked_once_and_declining_is_remembered() {
     assert!(matches!(app.dialogs.front(), Some(Dialog::Confirm { then: Then::InstallRosetta, .. })));
     assert!(front_text(&app).contains("Rosetta 2 is not installed"));
     app.answer_front(Answer::No);
-    assert!(app.log_text.contains("softwareupdate --install-rosetta --agree-to-license"));
+    assert!(app.log_text().contains("softwareupdate --install-rosetta --agree-to-license"));
     app.check_rosetta(true, false);
     assert!(app.dialogs.is_empty(), "declined once: never asked again");
 }
@@ -570,7 +570,7 @@ fn installing_skills_asks_then_asks_again_before_replacing() {
         remote: true,
         skills: vec![found(&a), found(&b)],
     })));
-    assert!(app.log_text.contains("Found 2 skill(s)."));
+    assert!(app.log_text().contains("Found 2 skill(s)."));
     app.install_skills(); // nothing ticked
     assert_eq!(front_text(&app), "Select one or more skills first (scan a source).");
     app.answer_front(Answer::Yes);
@@ -582,7 +582,8 @@ fn installing_skills_asks_then_asks_again_before_replacing() {
     assert!(text.starts_with("Install skill(s): alpha, beta\nSource: anthropics/skills @ abcdef0123\n"), "{text}");
     assert!(!text.contains("trusted list"));
     app.answer_front(Answer::Yes);
-    // alpha exists: the replacement is asked about, beta waits behind it
+    // the skills are vetted on a worker; alpha exists, so the replacement is asked about and beta waits behind it
+    pump(&mut app, |a| !a.dialogs.is_empty());
     let Some(Dialog::Confirm { title, then: Then::Replace(dest), .. }) = app.dialogs.front().cloned() else {
         panic!("expected the overwrite question")
     };
@@ -591,9 +592,10 @@ fn installing_skills_asks_then_asks_again_before_replacing() {
     assert!(!app.home.join(".claude/skills/beta").exists());
     app.answer_front(Answer::No); // keep alpha as it is
     assert!(app.dialogs.is_empty());
+    pump(&mut app, |a| !a.skills.busy); // beta is copied on a worker
     assert!(app.home.join(".claude/skills/beta/SKILL.md").exists());
     assert!(!app.home.join(".claude/skills/alpha/SKILL.md").exists());
-    assert!(app.log_text.contains("✓ beta → "));
+    assert!(app.log_text().contains("✓ beta → "));
     assert_eq!(app.skills.rows[1].marks, "C · ·"); // the marks follow
 }
 
@@ -617,9 +619,92 @@ fn skills_replace_an_existing_folder_when_agreed() {
     app.install_skills();
     assert!(front_text(&app).contains("not in brewcat's trusted list"));
     app.answer_front(Answer::Yes);
+    pump(&mut app, |a| !a.dialogs.is_empty()); // the overwrite question comes back from the worker
     app.answer_front(Answer::Yes); // replace
+    pump(&mut app, |a| !a.skills.busy);
     assert!(app.home.join(".claude/skills/alpha/SKILL.md").exists());
     assert!(app.dialogs.is_empty());
+}
+
+#[test]
+fn copying_skills_happens_on_a_worker_and_nothing_else_can_start_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path(), None);
+    let a = skill(dir.path(), "alpha");
+    app.skills.apply_scan(
+        ScanOk {
+            spec: "x/y".into(),
+            tmp: None,
+            commit: String::new(),
+            remote: false,
+            skills: vec![FoundSkill { folder: a, name: "alpha".into(), desc: String::new() }],
+        },
+        &app.home.clone(),
+    );
+    app.skills.select_all(true);
+    app.install_skills();
+    app.answer_front(Answer::Yes); // confirm
+    // the window is marked busy at once: the vetting and the copy run on a worker, not in this frame
+    assert!(app.skills.busy);
+    // while it works, a second install and a scan (which would delete the clone being copied) do nothing
+    app.install_skills();
+    assert!(app.dialogs.is_empty());
+    app.skills.source = "x/y".to_string();
+    app.scan_skills();
+    assert!(!app.skills.scanning);
+    pump(&mut app, |a| !a.skills.busy);
+    assert!(app.home.join(".claude/skills/alpha/SKILL.md").exists());
+    assert!(app.log_text().contains("✓ alpha → "));
+    assert!(app.skills.jobs.is_empty() && app.status.is_empty());
+    app.install_skills(); // idle again: the confirmation opens
+    assert!(!app.dialogs.is_empty());
+}
+
+#[test]
+fn a_skill_that_fails_to_copy_is_reported_and_frees_the_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path(), None);
+    let a = skill(dir.path(), "alpha");
+    app.skills.apply_scan(
+        ScanOk {
+            spec: "x/y".into(),
+            tmp: None,
+            commit: String::new(),
+            remote: false,
+            skills: vec![FoundSkill { folder: a.clone(), name: "alpha".into(), desc: String::new() }],
+        },
+        &app.home.clone(),
+    );
+    app.skills.select_all(true);
+    app.install_skills();
+    std::fs::remove_dir_all(&a).unwrap(); // the clone vanishes before the copy
+    app.answer_front(Answer::Yes);
+    pump(&mut app, |a| !a.skills.busy);
+    assert!(app.log_text().contains("✗ alpha → "), "{}", app.log_text());
+    assert!(app.skills.jobs.is_empty());
+}
+
+#[test]
+fn the_log_keeps_only_the_newest_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path(), None);
+    let extra = 500;
+    for i in 0..crate::gui::app::MAX_LOG_LINES + extra {
+        app.log(Tag::Out, &format!("line {i}\n"));
+    }
+    assert_eq!(app.log_lines.len(), crate::gui::app::MAX_LOG_LINES);
+    assert_eq!(app.log_lines[0].1, format!("line {extra}"));
+    assert_eq!(app.log_lines.last().unwrap().1, format!("line {}", crate::gui::app::MAX_LOG_LINES + extra - 1));
+    assert!(app.log_text().starts_with(&format!("line {extra}\nline {}\n", extra + 1)));
+}
+
+#[test]
+fn the_log_text_has_one_line_per_entry_and_a_chunk_with_several_lines_is_split() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path(), None);
+    app.log(Tag::Info, "a\nb\n");
+    app.log(Tag::Err, "no newline at the end");
+    assert_eq!(app.log_text(), "a\nb\nno newline at the end\n");
 }
 
 #[test]
@@ -628,7 +713,7 @@ fn a_failed_scan_is_reported_in_the_log() {
     let mut app = app_in(dir.path(), None);
     app.skills.scanning = true;
     app.handle(Msg::Scan(Err("git clone failed".to_string())));
-    assert!(!app.skills.scanning && app.log_text.contains("Scan failed: git clone failed"));
+    assert!(!app.skills.scanning && app.log_text().contains("Scan failed: git clone failed"));
 }
 
 #[test]
@@ -670,7 +755,7 @@ fn an_mcp_server_is_confirmed_then_written() {
     app.answer_front(Answer::Yes);
     let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(app.home.join(".claude.json")).unwrap()).unwrap();
     assert_eq!(config["mcpServers"]["memory"]["command"], "npx");
-    assert!(app.log_text.contains("✓ memory → "));
+    assert!(app.log_text().contains("✓ memory → "));
     assert_eq!(app.mcp.marks[1], "C · ·");
 }
 
@@ -912,7 +997,7 @@ fn an_unreadable_installed_list_keeps_the_marks_and_says_why() {
     let failing = tempfile::tempdir().unwrap();
     app.brew = Some(fake_brew(failing.path(), "list) exit 1 ;;"));
     app.refresh_installed();
-    pump(&mut app, |a| a.log_text.contains("could not read the installed"));
+    pump(&mut app, |a| a.log_text().contains("could not read the installed"));
     assert!(app.model.installed.has(Kind::Formula, "git"));
     assert!(app.status.starts_with("⚠ could not read the installed"));
 }

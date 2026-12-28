@@ -80,7 +80,14 @@ pub struct Captured {
     pub code: i32,
     pub stdout: String,
     pub stderr: String,
+    /// The command printed more than [`MAX_CAPTURE`] bytes on stdout or stderr: only the first part is kept.
+    /// Callers that need all of the output (a list of names, say) must treat this as a failure.
+    pub truncated: bool,
 }
+
+/// The most bytes kept from each of stdout and stderr. A command that prints more is still read to the end (so it
+/// never blocks on a full pipe), but the rest is dropped instead of filling memory.
+pub const MAX_CAPTURE: usize = 16 * 1024 * 1024;
 
 /// Exit code of `status` the way a shell reports it: the code, or `-signal`.
 pub fn exit_code(status: ExitStatus) -> i32 {
@@ -108,30 +115,42 @@ pub fn spawn_retrying(cmd: &mut Command) -> io::Result<Child> {
 /// `TimedOut`; the same happens with kind `Interrupted` after Ctrl-C ([`INTERRUPTED`]). Fails with the OS error
 /// when the command cannot be started.
 pub fn run_capture(argv: &[String], envs: &[(&str, &str)], timeout: Duration) -> io::Result<Captured> {
+    run_capture_limited(argv, envs, timeout, MAX_CAPTURE)
+}
+
+fn run_capture_limited(argv: &[String], envs: &[(&str, &str)], timeout: Duration, max: usize) -> io::Result<Captured> {
     let (prog, args) = argv.split_first().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty command"))?;
     let mut cmd = Command::new(prog);
     cmd.args(args).envs(envs.iter().copied()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0); // its own group, so a timeout can stop what the command spawned too
     let mut child = spawn_retrying(&mut cmd)?;
     // Each reader appends to a shared buffer and signals when the pipe reaches EOF, so the caller can stop waiting
     // for it (see below) and still keep what was read.
-    type Reader = (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>);
+    type Reader = (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>, Arc<AtomicBool>);
     let reader = |mut pipe: Box<dyn Read + Send>| -> Reader {
         let buf = Arc::new(Mutex::new(Vec::new()));
+        let cut = Arc::new(AtomicBool::new(false));
         let (done_tx, done_rx) = mpsc::channel();
-        let shared = buf.clone();
+        let (shared, cut_flag) = (buf.clone(), cut.clone());
         thread::spawn(move || {
             let mut chunk = [0u8; 8192];
             loop {
                 match pipe.read(&mut chunk) {
                     Ok(0) => break,
-                    Ok(n) => shared.lock().unwrap_or_else(|p| p.into_inner()).extend_from_slice(&chunk[..n]),
+                    Ok(n) => {
+                        let mut kept = shared.lock().unwrap_or_else(|p| p.into_inner());
+                        let room = max.saturating_sub(kept.len());
+                        kept.extend_from_slice(&chunk[..n.min(room)]);
+                        if n > room {
+                            cut_flag.store(true, Ordering::SeqCst); // keep reading: the command must not block on a full pipe
+                        }
+                    }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(_) => break,
                 }
             }
             let _ = done_tx.send(());
         });
-        (buf, done_rx)
+        (buf, done_rx, cut)
     };
     let out = reader(Box::new(child.stdout.take().expect("piped")));
     let err = reader(Box::new(child.stderr.take().expect("piped")));
@@ -161,12 +180,13 @@ pub fn run_capture(argv: &[String], envs: &[(&str, &str)], timeout: Duration) ->
     // already empty) are fine to ignore.
     unsafe { libc::killpg(child.id() as i32, libc::SIGKILL) };
     let drain_deadline = Instant::now() + Duration::from_secs(2);
-    let collect = |(buf, done): Reader| {
+    let collect = |(buf, done, cut): Reader| {
         let _ = done.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()));
         let bytes = buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        String::from_utf8_lossy(&bytes).into_owned()
+        (String::from_utf8_lossy(&bytes).into_owned(), cut.load(Ordering::SeqCst))
     };
-    Ok(Captured { code: exit_code(status), stdout: collect(out), stderr: collect(err) })
+    let ((stdout, stdout_cut), (stderr, stderr_cut)) = (collect(out), collect(err));
+    Ok(Captured { code: exit_code(status), stdout, stderr, truncated: stdout_cut || stderr_cut })
 }
 
 /// `argv` as owned strings, for callers that build commands from `&str` literals.
@@ -220,6 +240,24 @@ mod tests {
     fn captures_output_and_exit_code() {
         let r = run_capture(&argv(&["sh", "-c", "echo hi; echo oops >&2; exit 3"]), &[], Duration::from_secs(10)).unwrap();
         assert_eq!((r.code, r.stdout.as_str(), r.stderr.as_str()), (3, "hi\n", "oops\n"));
+    }
+
+    #[test]
+    fn output_past_the_limit_is_dropped_but_the_command_still_finishes() {
+        // 200 KB on both streams with room for 1000 bytes: the command must not block on a full pipe
+        let script = "head -c 200000 /dev/zero | tr '\\0' a; head -c 200000 /dev/zero | tr '\\0' b >&2; exit 4";
+        let r = run_capture_limited(&argv(&["sh", "-c", script]), &[], Duration::from_secs(20), 1000).unwrap();
+        assert_eq!(r.code, 4);
+        assert!(r.truncated);
+        assert_eq!((r.stdout.len(), r.stderr.len()), (1000, 1000));
+        assert!(r.stdout.bytes().all(|b| b == b'a') && r.stderr.bytes().all(|b| b == b'b'));
+    }
+
+    #[test]
+    fn output_within_the_limit_is_not_flagged() {
+        let r =
+            run_capture_limited(&argv(&["sh", "-c", "head -c 1000 /dev/zero | tr '\\0' a"]), &[], Duration::from_secs(10), 1000).unwrap();
+        assert!(!r.truncated && r.stdout.len() == 1000);
     }
 
     #[test]

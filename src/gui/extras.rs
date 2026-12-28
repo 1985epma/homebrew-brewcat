@@ -120,6 +120,9 @@ pub struct SkillsState {
     /// The temporary clone the listed skills live in.
     pub tmp: Option<PathBuf>,
     pub scanning: bool,
+    /// A worker is checking or copying skills right now. The temporary clone must stay, so no scan or second
+    /// install may start until it reports back.
+    pub busy: bool,
     pub bar: TargetBar,
     pub jobs: VecDeque<SkillJob>,
 }
@@ -213,7 +216,8 @@ impl SkillsState {
 
     /// The jobs for a confirmed plan, and the log lines for the skills that were skipped because a symlink in them
     /// points outside the skill folder.
-    pub fn build_jobs(&self, plan: &SkillPlan, home: &Path) -> (Vec<SkillJob>, Vec<(Tag, String)>) {
+    /// Walks every skill folder (the symlink check), so it belongs on a worker thread, not in the window's frame.
+    pub fn build_jobs(plan: &SkillPlan, home: &Path) -> (Vec<SkillJob>, Vec<(Tag, String)>) {
         let mut jobs = Vec::new();
         let mut log = Vec::new();
         for folder in &plan.folders {
@@ -246,14 +250,13 @@ impl SkillsState {
         }
     }
 
-    /// Install the front job and say how it went.
-    pub fn install_front(&mut self) -> Option<(Tag, String)> {
-        let job = self.jobs.pop_front()?;
+    /// Copy one skill to its destination and say how it went. Copies a whole folder tree: run it on a worker.
+    pub fn install_job(job: &SkillJob, source: &str, commit: &str) -> (Tag, String) {
         let name = core::skill_dir_name(&job.folder).unwrap_or_default();
-        Some(match core::install_skill(&job.folder, &job.dest, &self.scanned_spec, &self.scanned_commit) {
+        match core::install_skill(&job.folder, &job.dest, source, commit) {
             Ok(()) => (Tag::Info, format!("✓ {name} → {}\n", job.dest.display())),
             Err(e) => (Tag::Err, format!("✗ {name} → {}: {e}\n", job.dest.display())),
-        })
+        }
     }
 }
 
@@ -401,6 +404,12 @@ impl McpPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The synchronous equivalent of what the window does on a worker: take the front job and copy it.
+    fn install_front(st: &mut SkillsState) -> Option<(Tag, String)> {
+        let job = st.jobs.pop_front()?;
+        Some(SkillsState::install_job(&job, &st.scanned_spec, &st.scanned_commit))
+    }
     use std::fs;
     use std::os::unix::fs::symlink;
 
@@ -527,15 +536,14 @@ mod tests {
         let a = skill(dir.path(), "alpha");
         fs::create_dir_all(home.join(".claude/skills/other")).unwrap();
         fs::write(home.join(".claude/skills/other/SKILL.md"), "keep").unwrap();
-        let st = SkillsState::new();
         let dot = a.join("."); // what a source of "." produces
         let plan = SkillPlan { folders: vec![dot], targets: vec!["claude"], scope: Scope::User, project: None };
-        let (jobs, _) = st.build_jobs(&plan, &home);
+        let (jobs, _) = SkillsState::build_jobs(&plan, &home);
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].dest, home.join(".claude/skills/alpha"));
         let mut st = SkillsState::new();
         st.jobs = jobs.into();
-        st.install_front().unwrap();
+        install_front(&mut st).unwrap();
         assert!(home.join(".claude/skills/alpha/SKILL.md").is_file() && home.join(".claude/skills/other/SKILL.md").is_file());
     }
 
@@ -546,9 +554,8 @@ mod tests {
         let good = skill(dir.path(), "good");
         let evil = skill(dir.path(), "evil");
         symlink("/etc/hosts", evil.join("leak")).unwrap();
-        let st = SkillsState::new();
         let plan = SkillPlan { folders: vec![good.clone(), evil], targets: vec!["claude", "kiro"], scope: Scope::User, project: None };
-        let (jobs, log) = st.build_jobs(&plan, &home);
+        let (jobs, log) = SkillsState::build_jobs(&plan, &home);
         assert_eq!(jobs.len(), 2);
         assert_eq!(jobs[0].dest, home.join(".claude/skills/good"));
         assert_eq!(jobs[1].dest, home.join(".kiro/skills/good"));
@@ -568,18 +575,18 @@ mod tests {
         let mut st = SkillsState::new();
         st.scanned_spec = "anthropics/skills".to_string();
         let plan = SkillPlan { folders: vec![a, b], targets: vec!["claude"], scope: Scope::User, project: None };
-        st.jobs = st.build_jobs(&plan, &home).0.into();
+        st.jobs = SkillsState::build_jobs(&plan, &home).0.into();
         let dest_a = home.join(".claude/skills/alpha");
         assert_eq!(st.next_step(), JobStep::AskReplace(dest_a.clone()));
         st.jobs.pop_front(); // the user said no: skip it
         let JobStep::Install(job) = st.next_step() else { panic!("beta installs without a question") };
         assert_eq!(job.dest, home.join(".claude/skills/beta"));
-        let (tag, line) = st.install_front().unwrap();
+        let (tag, line) = install_front(&mut st).unwrap();
         assert_eq!(tag, Tag::Info);
         assert!(line.starts_with("✓ beta → ") && home.join(".claude/skills/beta/SKILL.md").exists());
         assert!(home.join(".claude/skills/alpha/old.txt").exists()); // untouched
         assert_eq!(st.next_step(), JobStep::Done);
-        assert!(st.install_front().is_none());
+        assert!(install_front(&mut st).is_none());
     }
 
     #[test]
@@ -591,10 +598,10 @@ mod tests {
         fs::write(home.join(".claude/skills/alpha/old.txt"), "old").unwrap();
         let mut st = SkillsState::new();
         let plan = SkillPlan { folders: vec![a], targets: vec!["claude"], scope: Scope::User, project: None };
-        st.jobs = st.build_jobs(&plan, &home).0.into();
+        st.jobs = SkillsState::build_jobs(&plan, &home).0.into();
         st.jobs.front_mut().unwrap().replace_ok = true;
         assert!(matches!(st.next_step(), JobStep::Install(_)));
-        st.install_front().unwrap();
+        install_front(&mut st).unwrap();
         assert!(!home.join(".claude/skills/alpha/old.txt").exists() && home.join(".claude/skills/alpha/.brewcat-source.json").exists());
     }
 
