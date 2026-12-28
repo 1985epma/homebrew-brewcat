@@ -72,7 +72,9 @@ impl BrewcatApp {
 
     /// "Install selected skills": ask first, with the source, warnings and destinations.
     pub fn install_skills(&mut self) {
-        if self.skills.busy {
+        // A scan that ends replaces the listed skills, the temporary clone and the source: what is confirmed here
+        // must not be installed from under it.
+        if self.skills.busy || self.skills.scanning {
             return;
         }
         let folders: Vec<PathBuf> = self.skills.checked().iter().map(|r| r.folder.clone()).collect();
@@ -85,7 +87,14 @@ impl BrewcatApp {
             Err(Some(dialog)) => return self.push_dialog(*dialog),
             Err(None) => return,
         };
-        let plan = SkillPlan { folders, targets, scope, project };
+        let plan = SkillPlan {
+            folders,
+            targets,
+            scope,
+            project,
+            source: self.skills.scanned_spec.clone(),
+            commit: self.skills.scanned_commit.clone(),
+        };
         match self.skills.confirm_text(&plan, &self.home) {
             Ok(text) => self.push_dialog(Dialog::Confirm { title: "Confirm installation".to_string(), text, then: Then::Skills(plan) }),
             Err(e) => self.error("Skills", &e.to_string()),
@@ -137,7 +146,7 @@ impl BrewcatApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let button =
                     crate::gui::theme::primary_button(ui, if self.skills.busy { "Installing…" } else { "Install selected skills" }, 0.0);
-                if ui.add_enabled(!self.skills.busy, button).clicked() {
+                if ui.add_enabled(!self.skills.busy && !self.skills.scanning, button).clicked() {
                     self.install_skills();
                 }
             });

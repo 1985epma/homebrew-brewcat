@@ -89,6 +89,9 @@ pub struct SkillPlan {
     pub targets: Vec<&'static str>,
     pub scope: Scope,
     pub project: Option<PathBuf>,
+    /// Where the skills came from and at which commit, as the confirmation said: a later scan must not change it.
+    pub source: String,
+    pub commit: String,
 }
 
 /// The next thing to do with the queue of skill jobs.
@@ -225,7 +228,13 @@ impl SkillsState {
             }
             for t in &plan.targets {
                 if let Ok(root) = core::skill_root(home, t, plan.scope, plan.project.as_deref()) {
-                    jobs.push(SkillJob { folder: folder.clone(), dest: root.join(&name), replace_ok: false });
+                    jobs.push(SkillJob {
+                        folder: folder.clone(),
+                        dest: root.join(&name),
+                        replace_ok: false,
+                        source: plan.source.clone(),
+                        commit: plan.commit.clone(),
+                    });
                 }
             }
         }
@@ -242,9 +251,9 @@ impl SkillsState {
     }
 
     /// Copy one skill to its destination and say how it went. Copies a whole folder tree: run it on a worker.
-    pub fn install_job(job: &SkillJob, source: &str, commit: &str) -> (Tag, String) {
+    pub fn install_job(job: &SkillJob) -> (Tag, String) {
         let name = core::skill_dir_name(&job.folder).unwrap_or_default();
-        match core::install_skill(&job.folder, &job.dest, source, commit) {
+        match core::install_skill(&job.folder, &job.dest, &job.source, &job.commit) {
             Ok(()) => (Tag::Info, format!("✓ {name} → {}\n", job.dest.display())),
             Err(e) => (Tag::Err, format!("✗ {name} → {}: {e}\n", job.dest.display())),
         }
@@ -399,7 +408,7 @@ mod tests {
     /// The synchronous equivalent of what the window does on a worker: take the front job and copy it.
     fn install_front(st: &mut SkillsState) -> Option<(Tag, String)> {
         let job = st.jobs.pop_front()?;
-        Some(SkillsState::install_job(&job, &st.scanned_spec, &st.scanned_commit))
+        Some(SkillsState::install_job(&job))
     }
     use std::fs;
     use std::os::unix::fs::symlink;
@@ -498,7 +507,14 @@ mod tests {
         }
         let mut st = SkillsState::new();
         st.apply_scan(scan_ok(std::slice::from_ref(&a), "someone/else"), &home);
-        let plan = SkillPlan { folders: vec![a.clone()], targets: vec!["claude", "vscode"], scope: Scope::User, project: None };
+        let plan = SkillPlan {
+            folders: vec![a.clone()],
+            targets: vec!["claude", "vscode"],
+            scope: Scope::User,
+            project: None,
+            source: String::new(),
+            commit: String::new(),
+        };
         let text = st.confirm_text(&plan, &home).unwrap();
         assert!(text.starts_with("Install skill(s): alpha\nSource: someone/else @ 0123456789\n"), "{text}");
         assert!(text.contains("⚠ This source is not in brewcat's trusted list"));
@@ -528,7 +544,14 @@ mod tests {
         fs::create_dir_all(home.join(".claude/skills/other")).unwrap();
         fs::write(home.join(".claude/skills/other/SKILL.md"), "keep").unwrap();
         let dot = a.join("."); // what a source of "." produces
-        let plan = SkillPlan { folders: vec![dot], targets: vec!["claude"], scope: Scope::User, project: None };
+        let plan = SkillPlan {
+            folders: vec![dot],
+            targets: vec!["claude"],
+            scope: Scope::User,
+            project: None,
+            source: String::new(),
+            commit: String::new(),
+        };
         let (jobs, _) = SkillsState::build_jobs(&plan, &home);
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].dest, home.join(".claude/skills/alpha"));
@@ -545,7 +568,14 @@ mod tests {
         let good = skill(dir.path(), "good");
         let evil = skill(dir.path(), "evil");
         symlink("/etc/hosts", evil.join("leak")).unwrap();
-        let plan = SkillPlan { folders: vec![good.clone(), evil], targets: vec!["claude", "kiro"], scope: Scope::User, project: None };
+        let plan = SkillPlan {
+            folders: vec![good.clone(), evil],
+            targets: vec!["claude", "kiro"],
+            scope: Scope::User,
+            project: None,
+            source: String::new(),
+            commit: String::new(),
+        };
         let (jobs, log) = SkillsState::build_jobs(&plan, &home);
         assert_eq!(jobs.len(), 2);
         assert_eq!(jobs[0].dest, home.join(".claude/skills/good"));
@@ -565,7 +595,14 @@ mod tests {
         fs::write(home.join(".claude/skills/alpha/old.txt"), "old").unwrap();
         let mut st = SkillsState::new();
         st.scanned_spec = "anthropics/skills".to_string();
-        let plan = SkillPlan { folders: vec![a, b], targets: vec!["claude"], scope: Scope::User, project: None };
+        let plan = SkillPlan {
+            folders: vec![a, b],
+            targets: vec!["claude"],
+            scope: Scope::User,
+            project: None,
+            source: String::new(),
+            commit: String::new(),
+        };
         st.jobs = SkillsState::build_jobs(&plan, &home).0.into();
         let dest_a = home.join(".claude/skills/alpha");
         assert_eq!(st.next_step(), JobStep::AskReplace(dest_a.clone()));
@@ -588,7 +625,14 @@ mod tests {
         fs::create_dir_all(home.join(".claude/skills/alpha")).unwrap();
         fs::write(home.join(".claude/skills/alpha/old.txt"), "old").unwrap();
         let mut st = SkillsState::new();
-        let plan = SkillPlan { folders: vec![a], targets: vec!["claude"], scope: Scope::User, project: None };
+        let plan = SkillPlan {
+            folders: vec![a],
+            targets: vec!["claude"],
+            scope: Scope::User,
+            project: None,
+            source: String::new(),
+            commit: String::new(),
+        };
         st.jobs = SkillsState::build_jobs(&plan, &home).0.into();
         st.jobs.front_mut().unwrap().replace_ok = true;
         assert!(matches!(st.next_step(), JobStep::Install(_)));

@@ -485,3 +485,33 @@ fn askpass_is_left_alone_when_right_and_replaced_atomically_when_not() {
     let left: Vec<_> = fs::read_dir(&cfg).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert_eq!(left, ["askpass.sh"]);
 }
+
+// ───────────────────────── kits and the platform ─────────────────────────
+#[test]
+fn a_kit_only_lists_what_exists_on_the_platform() {
+    for platform in [catalog::MAC, catalog::LINUX] {
+        let mut m = Model::new(platform);
+        m.category = KITS.to_string();
+        m.refresh();
+        assert!(!m.rows.is_empty(), "{platform} has kits");
+        for row in &m.rows {
+            let Obj::Kit(kit) = &row.obj else { panic!("only kits in the Kits view") };
+            let here = m.kit_items(kit).len();
+            assert!(here > 0, "{} has nothing for {platform} but is listed", kit.name);
+            assert!(row.kind.ends_with(&format!("/{here}")), "{}: {} should count only what exists on {platform}", kit.name, row.kind);
+        }
+        assert_eq!(m.count(KITS), Some(m.rows.len()), "the count of the category follows the list ({platform})");
+    }
+}
+
+#[test]
+fn a_kit_of_mac_apps_is_not_offered_on_linux() {
+    let office = |platform: &str| {
+        let mut m = Model::new(platform);
+        m.category = KITS.to_string();
+        m.refresh();
+        names(&m).contains(&"Office Essentials".to_string())
+    };
+    assert!(office(catalog::MAC));
+    assert!(!office(catalog::LINUX), "nothing in that kit can be installed on Linux");
+}

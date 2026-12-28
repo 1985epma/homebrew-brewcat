@@ -49,7 +49,7 @@ PACKAGES TAB
   Row menu    The "⋯" at the end of a row: install, uninstall, add to the list, copy the command,
               open the page. Double-click a row to add it to or remove it from your list.
   Counts      The number next to each category follows the profile, platform, search and filter.
-  Small window  Under ~880 px the category list becomes a drop-down; under ~700 px the details panel
+  Small window  Under ~1130 px the category list becomes a drop-down; under ~920 px the details panel
               is hidden (the row menu still has every action).
   Empty views A view with nothing in it says why and offers the way out (clear the search, look in
               all of Homebrew, show every status).

@@ -351,7 +351,7 @@ impl BrewcatApp {
         ui.add(egui::Label::new(RichText::new(&row.name).size(18.0).strong()).wrap());
         match &row.obj {
             Obj::Kit(kit) => {
-                let items: Vec<Item> = kit.keys.iter().filter_map(|k| self.model.lookup(k)).collect();
+                let items: Vec<Item> = self.model.kit_items(kit);
                 ui.label(RichText::new(format!("Kit • {} • {} packages", kit.profile, items.len())).weak());
                 ui.add_space(6.0);
                 let mut text = format!("{}\n", kit.desc);
@@ -401,7 +401,7 @@ impl BrewcatApp {
         if ui.add(full("Copy command")).clicked() {
             self.run_row_action(RowAction::CopyCommand);
         }
-        if ui.add_enabled(can && !is_kit, full("Open page")).clicked() {
+        if ui.add_enabled(!is_kit, full("Open page")).clicked() {
             self.run_row_action(RowAction::OpenPage);
         }
         self.cart_box(ui);

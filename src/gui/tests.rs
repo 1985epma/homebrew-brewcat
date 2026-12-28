@@ -1437,7 +1437,13 @@ fn a_worker_that_panics_clears_what_it_had_marked_as_in_progress() {
     assert!(app.log_text().contains("✗ Internal error while scanning for skills: boom"), "{}", app.log_text());
 
     app.skills.busy = true;
-    app.skills.jobs.push_back(crate::gui::msg::SkillJob { folder: "a".into(), dest: "b".into(), replace_ok: false });
+    app.skills.jobs.push_back(crate::gui::msg::SkillJob {
+        folder: "a".into(),
+        dest: "b".into(),
+        replace_ok: false,
+        source: String::new(),
+        commit: String::new(),
+    });
     fail(&app, Job::SkillCopy);
     pump(&mut app, |a| !a.skills.busy);
     assert!(app.skills.jobs.is_empty(), "the rest of the queue is dropped");
@@ -1475,4 +1481,145 @@ fn a_worker_that_finishes_normally_reports_nothing_extra() {
     std::thread::sleep(Duration::from_millis(50));
     app.drain();
     assert!(!app.log_text().contains("Internal error"));
+}
+
+// ───────────────────────── the second round of fixes ─────────────────────────
+fn scan_of(spec: &str, commit: &str, folder: &Path) -> ScanOk {
+    ScanOk {
+        spec: spec.into(),
+        tmp: None,
+        commit: commit.into(),
+        remote: false,
+        skills: vec![FoundSkill { folder: folder.to_path_buf(), name: "alpha".into(), desc: String::new() }],
+    }
+}
+
+#[test]
+fn skills_cannot_be_installed_while_a_scan_is_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path(), None);
+    let a = skill(dir.path(), "alpha");
+    app.skills.apply_scan(scan_of("x/y", "c1", &a), &app.home.clone());
+    app.skills.select_all(true);
+    app.skills.bar.on = [true, false, false];
+    app.skills.scanning = true; // a second scan is on its way: it will replace the list and the source
+    app.install_skills();
+    assert!(app.dialogs.is_empty(), "nothing is asked, nothing is installed");
+    app.skills.scanning = false;
+    app.install_skills();
+    assert_eq!(app.dialogs.len(), 1, "once the scan is over the question is asked");
+}
+
+#[test]
+fn a_skill_is_recorded_with_the_source_that_was_confirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path(), None);
+    let a = skill(dir.path(), "alpha");
+    app.skills.apply_scan(scan_of("x/y", "c1", &a), &app.home.clone());
+    app.skills.select_all(true);
+    app.skills.bar.on = [true, false, false];
+    app.install_skills();
+    assert!(front_text(&app).contains("Source: x/y @ c1"));
+    // another scan lands while the question is open: it must not change what was confirmed
+    app.skills.apply_scan(scan_of("other/repo", "c2", &a), &app.home.clone());
+    app.answer_front(Answer::Yes);
+    pump(&mut app, |a| !a.skills.busy && a.skills.jobs.is_empty() && a.home.join(".claude/skills/alpha").exists());
+    let note = std::fs::read_to_string(app.home.join(".claude/skills/alpha/.brewcat-source.json")).unwrap();
+    assert!(note.contains("\"x/y\"") && note.contains("\"c1\""), "{note}");
+    assert!(!note.contains("other/repo") && !note.contains("c2"), "{note}");
+}
+
+#[test]
+fn clearing_the_search_drops_what_homebrew_found_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path(), Some("/fake/brew".into()));
+    app.model.search = "zzdocker".to_string();
+    app.on_search_changed();
+    app.handle(Msg::Search { query: "zzdocker".to_string(), found: vec![(Kind::Formula, "zzdocker-extra".to_string())] });
+    assert!(app.model.rows.iter().any(|r| r.name == "zzdocker-extra"), "the result is listed");
+    assert_eq!(app.model.count(crate::gui::state::SEARCH), Some(1));
+    app.model.search.clear(); // what Esc does
+    app.on_search_changed();
+    assert!(app.model.extra.is_empty());
+    assert!(!app.model.rows.iter().any(|r| r.name == "zzdocker-extra"), "it is gone from the rows too");
+    assert_eq!(app.model.count(crate::gui::state::SEARCH), Some(0), "and from the counts");
+    // one letter is not a search either
+    app.model.search = "zzdocker".to_string();
+    app.on_search_changed();
+    app.handle(Msg::Search { query: "zzdocker".to_string(), found: vec![(Kind::Formula, "zzdocker-extra".to_string())] });
+    app.model.search = "z".to_string();
+    app.on_search_changed();
+    assert!(!app.model.rows.iter().any(|r| r.name == "zzdocker-extra"));
+}
+
+#[test]
+fn shortcuts_wait_while_a_question_is_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path(), None);
+    let ctx = app.ctx.clone();
+    app.info("Title", "A question");
+    key_frame(&ctx, &mut app, egui::Key::Num2, egui::Modifiers::COMMAND, None);
+    assert_eq!(app.tab, Tab::Packages, "the tab behind the question does not change");
+    key_frame(&ctx, &mut app, egui::Key::F1, egui::Modifiers::NONE, None);
+    assert!(!app.show_help, "the guide does not open behind the question");
+    app.answer_front(Answer::Yes);
+    key_frame(&ctx, &mut app, egui::Key::Num2, egui::Modifiers::COMMAND, None);
+    assert_eq!(app.tab, Tab::Skills, "with nothing open the shortcut works again");
+    key_frame(&ctx, &mut app, egui::Key::F1, egui::Modifiers::NONE, None);
+    assert!(app.show_help);
+}
+
+#[test]
+fn refresh_by_shortcut_does_not_start_a_second_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path(), Some("/fake/brew".into()));
+    let ctx = app.ctx.clone();
+    app.busy = true; // an install is running
+    key_frame(&ctx, &mut app, egui::Key::R, egui::Modifiers::COMMAND, None);
+    assert!(!app.loading_installed);
+    app.busy = false;
+    app.loading_installed = true; // a read is already going
+    key_frame(&ctx, &mut app, egui::Key::R, egui::Modifiers::COMMAND, None);
+    assert!(app.log_text().is_empty() && app.loading_installed);
+    app.loading_installed = false;
+    key_frame(&ctx, &mut app, egui::Key::R, egui::Modifiers::COMMAND, None);
+    assert!(app.loading_installed, "free: the shortcut reads the list");
+}
+
+#[test]
+fn an_install_answered_while_brew_is_busy_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let brew = fake_brew(dir.path(), "*) echo ok ;;");
+    let mut app = app_in(dir.path(), Some(brew));
+    app.busy = true; // another run is going
+    app.run_brew(vec![v(&["install", "jq"])]);
+    assert!(app.log_text().contains("still running something else"), "{}", app.log_text());
+    let toast = app.toast.as_ref().expect("a message in the corner");
+    assert!(!toast.ok);
+    assert!(calls(dir.path()).is_empty(), "nothing was started");
+}
+
+#[test]
+fn open_page_does_not_need_brew_nor_a_free_window() {
+    // Opening a page is not a brew command: with brew missing, or an install running, the button still works.
+    for (brew, busy) in [(None, false), (Some("/fake/brew".to_string()), true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path(), brew);
+        app.busy = busy;
+        app.model.select_first();
+        let mut pointer = Pointer::new();
+        for _ in 0..4 {
+            pointer.frame(&mut app, vec![]);
+        }
+        // the buttons of the details panel sit in this band; below it is "Export Brewfile", which opens a file dialog
+        'scan: for y in (300..420).step_by(2) {
+            for x in [900.0, 1000.0, 1100.0] {
+                pointer.click(&mut app, x, y as f32);
+                if !app.opened_urls.is_empty() {
+                    break 'scan;
+                }
+            }
+        }
+        assert!(!app.opened_urls.is_empty(), "brew {:?}, busy {busy}: the button never opened the page", app.brew);
+    }
 }

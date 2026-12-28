@@ -165,4 +165,7 @@ pub struct SkillJob {
     pub dest: PathBuf,
     /// The user agreed to replace what is at `dest`.
     pub replace_ok: bool,
+    /// Where the skill came from and at which commit, as the confirmation said (written to `.brewcat-source.json`).
+    pub source: String,
+    pub commit: String,
 }
