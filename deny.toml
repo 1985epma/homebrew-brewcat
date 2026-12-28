@@ -5,9 +5,6 @@
 version = 2
 # A yanked crate was pulled by its author because it is broken or unsafe: update it (`cargo update -p <crate>`).
 yanked = "deny"
-ignore = [
-    { id = "RUSTSEC-2026-0724", reason = "zbus 5.x is pinned by accesskit_unix and atspi (egui's accessibility layer), so it cannot be updated from here. It is in the Linux build only (not in the macOS tree) and only means the accessibility bridge can lose its D-Bus connection; nothing in brewcat talks D-Bus itself. Remove this line when egui moves to a fixed zbus." },
-]
 
 [licenses]
 version = 2
