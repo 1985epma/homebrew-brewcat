@@ -89,6 +89,13 @@ pub struct Captured {
 /// never blocks on a full pipe), but the rest is dropped instead of filling memory.
 pub const MAX_CAPTURE: usize = 16 * 1024 * 1024;
 
+/// True when a process with this pid exists (one that belongs to another user counts: it answers EPERM).
+pub fn pid_alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else { return false };
+    // SAFETY: signal 0 only checks that the process exists and can be signalled.
+    unsafe { libc::kill(pid, 0) == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+}
+
 /// Exit code of `status` the way a shell reports it: the code, or `-signal`.
 pub fn exit_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or_else(|| -status.signal().unwrap_or(1))

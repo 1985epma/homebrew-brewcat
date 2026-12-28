@@ -410,6 +410,41 @@ fn staging_name(dest: &Path, tag: &str) -> PathBuf {
     sibling(dest, &format!(".brewcat-{tag}-{}", std::process::id()))
 }
 
+/// Pick up after an install of `dest` that died half way (a crash, a power cut, `kill -9`). It leaves
+/// `<name>.brewcat-new-<pid>`, a copy that was never finished, and maybe `<name>.brewcat-old-<pid>`, the previous
+/// version set aside for the swap. Only the leftovers of a process that no longer runs are touched: another brewcat
+/// may be installing right now. When the crash came between the two renames `dest` is missing and the set-aside copy
+/// is the only one there is, so it goes back; otherwise it is only in the way. Best effort: a failure here must not
+/// stop the install that is about to run.
+fn recover_interrupted_install(dest: &Path) {
+    let (Some(parent), Some(name)) = (dest.parent(), dest.file_name().map(|n| n.to_string_lossy().into_owned())) else { return };
+    let Ok(entries) = fs::read_dir(parent) else { return };
+    let prefix = format!("{name}.brewcat-");
+    let mut set_aside = Vec::new();
+    for entry in entries.flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let Some((kind, pid)) = file.strip_prefix(&prefix).and_then(|rest| rest.split_once('-')) else { continue };
+        let Ok(pid) = pid.parse::<u32>() else { continue };
+        if pid == std::process::id() || crate::sys::pid_alive(pid) {
+            continue; // this process cleans up its own below; a live one is at work
+        }
+        match kind {
+            "new" => {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+            "old" => set_aside.push(entry.path()),
+            _ => {}
+        }
+    }
+    for old in set_aside {
+        if fs::symlink_metadata(dest).is_err() {
+            let _ = fs::rename(&old, dest);
+        } else {
+            let _ = fs::remove_dir_all(&old);
+        }
+    }
+}
+
 /// Copy the skill in `folder` to `dest` (replacing what is there, leaving out `.git`) and record where it came
 /// from in `.brewcat-source.json`.
 ///
@@ -423,6 +458,7 @@ pub fn install_skill(folder: &Path, dest: &Path, source: &str, commit: &str) -> 
     }
     let parent = dest.parent().ok_or_else(|| Error("the destination has no parent folder".into()))?;
     fs::create_dir_all(parent)?;
+    recover_interrupted_install(dest);
     let (staging, old) = (staging_name(dest, "new"), staging_name(dest, "old"));
     for leftover in [&staging, &old] {
         if fs::symlink_metadata(leftover).is_ok() {
@@ -949,6 +985,90 @@ mod tests {
         }
         let leftovers: Vec<_> = fs::read_dir(dest.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(leftovers.len(), 1, "no staging folder left behind: {leftovers:?}");
+    }
+
+    /// A pid that no process has (far above what any system hands out).
+    const DEAD_PID: u32 = 2_000_000_000;
+
+    fn skill_source(dir: &Path, name: &str, text: &str) -> PathBuf {
+        let src = dir.join("src").join(name);
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("SKILL.md"), text).unwrap();
+        src
+    }
+
+    #[test]
+    fn an_install_that_died_between_the_two_renames_gets_the_previous_version_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = dir.path().join("home/.claude/skills");
+        let dest = skills.join("demo");
+        let set_aside = skills.join(format!("demo.brewcat-old-{DEAD_PID}"));
+        fs::create_dir_all(&set_aside).unwrap();
+        fs::write(set_aside.join("SKILL.md"), "v1").unwrap();
+        // the new copy cannot be made (there is no such folder), so what is left is what the crash left
+        let missing = dir.path().join("src/demo");
+        assert!(install_skill(&missing, &dest, "o/r", "c").is_err());
+        assert_eq!(fs::read_to_string(dest.join("SKILL.md")).unwrap(), "v1", "the skill is back where it was");
+        assert!(!set_aside.exists());
+    }
+
+    #[test]
+    fn leftovers_of_a_dead_install_are_swept_and_the_new_version_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = dir.path().join("home/.claude/skills");
+        let dest = skills.join("demo");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("SKILL.md"), "v2").unwrap();
+        for tag in ["new", "old"] {
+            let leftover = skills.join(format!("demo.brewcat-{tag}-{DEAD_PID}"));
+            fs::create_dir_all(&leftover).unwrap();
+            fs::write(leftover.join("SKILL.md"), "stale").unwrap();
+        }
+        install_skill(&skill_source(dir.path(), "demo", "v3"), &dest, "o/r", "c").unwrap();
+        assert_eq!(fs::read_to_string(dest.join("SKILL.md")).unwrap(), "v3");
+        let names: Vec<_> = fs::read_dir(&skills).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["demo"], "nothing else is left in the skills folder");
+    }
+
+    #[test]
+    fn what_a_running_install_is_using_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = dir.path().join("home/.claude/skills");
+        let dest = skills.join("demo");
+        let parent_pid = std::os::unix::process::parent_id(); // runs, and is not this process
+        let busy = skills.join(format!("demo.brewcat-new-{parent_pid}"));
+        fs::create_dir_all(&busy).unwrap();
+        fs::write(busy.join("SKILL.md"), "half copied").unwrap();
+        install_skill(&skill_source(dir.path(), "demo", "v1"), &dest, "o/r", "c").unwrap();
+        assert_eq!(fs::read_to_string(busy.join("SKILL.md")).unwrap(), "half copied");
+        assert_eq!(fs::read_to_string(dest.join("SKILL.md")).unwrap(), "v1");
+    }
+
+    #[test]
+    fn other_skills_and_unrelated_names_are_never_touched_by_the_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = dir.path().join("home/.claude/skills");
+        let dest = skills.join("demo");
+        let keep = [
+            format!("other.brewcat-old-{DEAD_PID}"),      // another skill's leftover
+            format!("demo.brewcat-old-{DEAD_PID}x"),      // not a pid
+            format!("demo-extra.brewcat-new-{DEAD_PID}"), // another skill whose name starts the same
+            "demo.brewcat-keep-1".to_string(),            // not one of ours
+        ];
+        for name in &keep {
+            fs::create_dir_all(skills.join(name)).unwrap();
+        }
+        install_skill(&skill_source(dir.path(), "demo", "v1"), &dest, "o/r", "c").unwrap();
+        for name in &keep {
+            assert!(skills.join(name).exists(), "{name} must stay");
+        }
+    }
+
+    #[test]
+    fn pid_alive_tells_a_running_process_from_a_missing_one() {
+        assert!(crate::sys::pid_alive(std::process::id()));
+        assert!(!crate::sys::pid_alive(DEAD_PID));
+        assert!(!crate::sys::pid_alive(u32::MAX), "a number no pid can be");
     }
 
     #[test]
